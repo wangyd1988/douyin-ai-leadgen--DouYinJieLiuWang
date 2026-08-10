@@ -1,0 +1,22 @@
+:root {
+  --primary: #5e5ce6;
+  --primary-dark: #4b48d8;
+  --sidebar-bg: #1f2030;
+  --sidebar-active: #2c2d44;
+  --bg: #f4f5fb;
+}
+* { box-sizing: border-box; }
+html, body, #app { height: 100%; margin: 0; }
+body {
+  font-family: -apple-system, "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
+  background: var(--bg);
+  color: #1f2330;
+}
+.el-button--primary { --el-button-bg-color: var(--primary); --el-button-border-color: var(--primary); --el-button-hover-bg-color: var(--primary-dark); --el-button-hover-border-color: var(--primary-dark); }
+.page-title { font-size: 18px; font-weight: 600; margin: 0; }
+.page-sub { color: #909399; font-size: 13px; margin: 4px 0 0; }
+.card { background: #fff; border-radius: 10px; padding: 18px; box-shadow: 0 1px 4px rgba(0,0,0,.04); }
+.scroll-y { overflow-y: auto; }
+.level-tag-high { background: #ffeceb; color: #f5392c; }
+.level-tag-mid  { background: #fff4e6; color: #f87b1e; }
+.level-tag-low  { background: #eef1ff; color: #5e5ce6; }

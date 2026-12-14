@@ -31,4 +31,17 @@ async def status(deep: bool = False):
         except Exception as e:
             logged = False
             log(f"【登录】校验失败：{e}", "warn")
-    return {"storage_exists": has, "logged_in": logged}
+    # 附带当前激活账号或模板的 uid（供消息页判断自己发出的消息）
+    uid = ""
+    try:
+        from app.services import message_service, dm_api
+        acc = message_service._get_active_account()
+        if acc and acc.get("uid"):
+            uid = str(acc["uid"])
+        else:
+            st = dm_api.template_status()
+            if st.get("my_uid"):
+                uid = str(st["my_uid"])
+    except Exception:
+        pass
+    return {"storage_exists": has, "logged_in": logged, "uid": uid}

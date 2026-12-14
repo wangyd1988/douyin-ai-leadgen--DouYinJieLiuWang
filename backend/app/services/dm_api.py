@@ -37,6 +37,14 @@ _tpl_cache: Optional[dict] = None
 _uid_cache: Optional[int] = None
 
 
+def clear_auth_cache() -> None:
+    """重新扫码登录或模板更新后清缓存，确保立即使用新凭证。"""
+    global _auth_cache, _tpl_cache, _uid_cache
+    _auth_cache = None
+    _tpl_cache = None
+    _uid_cache = None
+
+
 def load_auth(force: bool = False) -> DouyinAuth:
     """从 storage_state.json 读 cookie + web_protect/crypt_sdk 凭证,构造 DouyinAuth。"""
     global _auth_cache
@@ -80,7 +88,8 @@ def resolve_uid(profile_url_or_sec: str) -> Tuple[int, str]:
     建议重新登录刷新 storage_state.json。"""
     auth = load_auth()
     s = profile_url_or_sec.strip()
-    resp = DouyinAPI.get_user_info(auth, s)
+    from app.services import proxy_pool
+    resp = DouyinAPI.get_user_info(auth, s, proxies=proxy_pool.get_requests_proxies())
     u = (resp or {}).get("user") or {}
     uid = u.get("uid")
     if not uid:
@@ -145,8 +154,10 @@ def create_conversation(to_user_id: int) -> Tuple[str, int, str]:
     cv2.idempotent_id = str(uuid.uuid4())
     headers = HeaderBuilder.build(HeaderType.PROTOBUF).get()
     headers["referer"] = "https://www.douyin.com/"
+    from app.services import proxy_pool
     r = requests.post(tpl["create"]["url"], headers=headers, cookies=tpl["create"]["cookies"],
-                      data=m.SerializeToString(), verify=False, timeout=20)
+                      data=m.SerializeToString(), proxies=proxy_pool.get_requests_proxies(),
+                      verify=False, timeout=20)
     pr = RespProto.Response(); pr.ParseFromString(r.content)
     rd = protobuf_to_dict(pr)
     infos = rd.get("body", {}).get("create_conversation_v2_body", {}).get("conversation_info_list", [])
@@ -187,8 +198,10 @@ def send_message(to_user_id: int, content: str) -> Tuple[bool, str]:
     # headers map(含 identity_security_*)与顶层 sig 留空、auth_type=1 原样保留
 
     try:
+        from app.services import proxy_pool
         r = requests.post(tpl["send"]["url"], headers=_clean_headers(tpl["send"]["headers"]),
                           cookies=tpl["send"]["cookies"], data=m.SerializeToString(),
+                          proxies=proxy_pool.get_requests_proxies(),
                           verify=False, timeout=20)
     except Exception as e:
         return False, f"发送请求异常: {type(e).__name__}"

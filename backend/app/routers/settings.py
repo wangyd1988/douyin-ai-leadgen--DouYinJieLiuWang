@@ -15,16 +15,50 @@ router = APIRouter(prefix="/api", tags=["system"])
 def get_settings(s: Session = Depends(get_session)):
     rows = s.exec(select(SystemSetting)).all()
     data = {r.key: r.value for r in rows}
+    # 绝不向前端下发明文 API Key
+    data.pop("ai_api_key", None)
     # 类型转换
-    for k in ("reply_level2", "dedup_comment", "dedup_lead"):
+    for k in ("reply_level2", "dedup_comment", "dedup_lead",
+              "safety_assist_only", "safety_circuit_breaker", "safety_active_hours_only",
+              "safety_skip_missing_uid"):
         if k in data:
             data[k] = str(data[k]).lower() in ("1", "true", "yes")
+    from app.services import safety_guard
+    summary = safety_guard.get_safety_summary()
     # AI 配置（DB 优先，回退 .env）；API Key 仅返回掩码
     from app.services import llm
     acfg = llm.ai_config()
     key = acfg["api_key"]
     masked = (key[:3] + "****" + key[-4:]) if len(key) > 8 else ("****" if key else "")
     return {**data,
+            "safety_assist_only": summary["assist_only"],
+            "safety_circuit_breaker": summary["circuit_breaker"],
+            "safety_active_hours_only": summary["active_hours_only"],
+            "safety_active_hour_start": summary["active_hour_start"],
+            "safety_active_hour_end": summary["active_hour_end"],
+            "safety_daily_dm_cap": summary["daily_dm_cap"],
+            "safety_daily_dm_used": summary["daily_dm_used"],
+            "safety_hourly_dm_cap": summary["hourly_dm_cap"],
+            "safety_hourly_dm_used": summary["hourly_dm_used"],
+            "safety_min_dm_interval_sec": summary["min_dm_interval_sec"],
+            "safety_max_consecutive_fails": summary["max_consecutive_fails"],
+            "safety_daily_scrape_cap": summary["daily_scrape_cap"],
+            "safety_daily_scrape_used": summary["daily_scrape_used"],
+            "safety_cooldown_minutes": summary["cooldown_minutes"],
+            "safety_max_monitors": summary["max_monitors"],
+            "safety_max_monitor_minutes": summary["max_monitor_minutes"],
+            "safety_max_keywords_per_run": summary["max_keywords_per_run"],
+            "safety_max_links_per_run": summary["max_links_per_run"],
+            "safety_max_videos_per_keyword": summary["max_videos_per_keyword"],
+            "safety_skip_missing_uid": summary["skip_missing_uid"],
+            "safety_auto_reply_poll_sec": summary["auto_reply_poll_sec"],
+            "safety_max_convs_per_poll": summary["max_convs_per_poll"],
+            "safety_active_monitors": summary["active_monitors"],
+            "safety_outbound_busy": summary["outbound_busy"],
+            "safety_cooldown": summary["cooldown"],
+            "safety_in_active_hours": summary["in_active_hours"],
+            "safety_scrape_delay_min": summary["scrape_delay_min"],
+            "safety_scrape_delay_max": summary["scrape_delay_max"],
             "ai_provider": acfg["provider"], "ai_base_url": acfg["base_url"],
             "ai_model": acfg["model"], "ai_has_key": bool(key), "ai_api_key_masked": masked,
             # 向后兼容旧前端字段
@@ -76,3 +110,17 @@ def prompt_default():
     """返回提示词默认文本（供前端「恢复默认」，不落库）。"""
     return {"intent_prompt": cfg.default_intent_prompt,
             "dm_gen_prompt": cfg.default_dm_gen_prompt}
+
+
+@router.get("/safety/status")
+def safety_status():
+    """查询安全护栏状态（含配额与熔断冷却状态）。"""
+    from app.services import safety_guard
+    return safety_guard.get_safety_summary()
+
+
+@router.post("/safety/clear-cooldown")
+def clear_safety_cooldown():
+    """手动解除熔断冷却保护期。"""
+    from app.services import safety_guard
+    return safety_guard.clear_cooldown()

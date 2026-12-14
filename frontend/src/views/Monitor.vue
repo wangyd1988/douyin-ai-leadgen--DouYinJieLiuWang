@@ -32,8 +32,8 @@
         <el-table-column label="评论数" width="80" prop="comment_count_db" />
         <el-table-column label="线索数" width="80" prop="lead_count" />
         <el-table-column label="监控轮次" width="90" prop="monitor_rounds" />
-        <el-table-column label="最后挖掘" width="150">
-          <template #default="{ row }">{{ row.last_mined_at || '—' }}</template>
+        <el-table-column label="最后挖掘" width="165">
+          <template #default="{ row }">{{ fmtTime(row.last_mined_at) }}</template>
         </el-table-column>
         <el-table-column label="操作" width="230" fixed="right">
           <template #default="{ row }">
@@ -89,6 +89,7 @@
 <script setup>
 import { ref, reactive, onMounted } from 'vue'
 import http from '@/api/client'
+import { fmtTime } from '@/utils/format'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { Plus, Refresh } from '@element-plus/icons-vue'
 
@@ -110,7 +111,14 @@ async function saveGrp() {
   await http.post('/groups', grpForm.value); grpDlg.value = false; ElMessage.success('已创建'); load()
 }
 async function delGrp(id) { await http.delete(`/groups/${id}`); load() }
-async function mine(id) { mining[id]=true; try { const r=await http.post(`/monitor/mine/${id}`); ElMessage.success(`新评论 ${r.new_comments}，新线索 ${r.new_leads||0}`) } finally { mining[id]=false } }
+async function mine(id) {
+  mining[id] = true
+  try {
+    const r = await http.post(`/monitor/mine/${id}`, null, { timeout: 0 })
+    ElMessage.success(`新评论 ${r.new_comments}，新线索 ${r.new_leads || 0}`)
+    await load()
+  } finally { mining[id] = false }
+}
 async function pause(id) { await http.post('/monitor/pause', { ids:[id] }); ElMessage.success('已暂停'); load() }
 async function resume(id) { await http.post('/monitor/resume', { ids:[id] }); ElMessage.success('已恢复监控'); load() }
 async function del(id) {

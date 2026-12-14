@@ -2,7 +2,7 @@
 from typing import Optional
 from datetime import datetime, timedelta
 from fastapi import APIRouter, Depends
-from sqlmodel import Session, select
+from sqlmodel import Session, select, func
 
 from app.db import get_session
 from app.models import Video
@@ -13,14 +13,24 @@ router = APIRouter(prefix="/api/videos", tags=["videos"])
 
 @router.get("")
 def list_videos(status: Optional[str] = None, group_id: Optional[int] = None,
+                limit: int = 500, offset: int = 0, paged: bool = False,
                 s: Session = Depends(get_session)):
-    stmt = select(Video)
+    conds = []
     if status:
-        stmt = stmt.where(Video.status == status)
+        conds.append(Video.status == status)
     if group_id:
-        stmt = stmt.where(Video.group_id == group_id)
-    stmt = stmt.order_by(Video.collected_at.desc())
-    return s.exec(stmt).all()
+        conds.append(Video.group_id == group_id)
+    stmt = select(Video)
+    for c in conds:
+        stmt = stmt.where(c)
+    items = s.exec(stmt.order_by(Video.collected_at.desc()).offset(offset).limit(limit)).all()
+    if paged:
+        cstmt = select(func.count(Video.id))
+        for c in conds:
+            cstmt = cstmt.where(c)
+        total = s.exec(cstmt).first() or 0
+        return {"total": total, "items": items}
+    return items
 
 
 @router.post("/filter")

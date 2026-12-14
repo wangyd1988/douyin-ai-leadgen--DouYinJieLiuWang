@@ -2,15 +2,15 @@
   <div class="leads">
     <!-- 顶部筛选 -->
     <div class="card filter-bar">
-      <el-radio-group v-model="level" @change="load">
+      <el-radio-group v-model="level" @change="resetAndLoad">
         <el-radio-button label="全部">全部</el-radio-button>
         <el-radio-button label="高">🔥 高意向 ({{ cnt.高 }})</el-radio-button>
         <el-radio-button label="中">中意向 ({{ cnt.中 }})</el-radio-button>
         <el-radio-button label="低">低意向 ({{ cnt.低 }})</el-radio-button>
       </el-radio-group>
       <div class="right">
-        <el-input v-model="q" placeholder="搜索昵称/评论" clearable style="width:200px" @keyup.enter="load" @clear="load" />
-        <el-select v-model="status" placeholder="状态" clearable style="width:130px" @change="load">
+        <el-input v-model="q" placeholder="搜索昵称/评论" clearable style="width:200px" @keyup.enter="resetAndLoad" @clear="resetAndLoad" />
+        <el-select v-model="status" placeholder="状态" clearable style="width:130px" @change="resetAndLoad">
           <el-option label="待处理" value="待处理" />
           <el-option label="已私信" value="已私信" />
           <el-option label="已忽略" value="已忽略" />
@@ -32,7 +32,7 @@
 
     <!-- 表格 -->
     <div class="card" style="padding:0">
-      <el-table :data="rows" @selection-change="onSel" height="calc(100vh - 280px)" stripe>
+      <el-table :data="rows" @selection-change="onSel" height="calc(100vh - 330px)" stripe>
         <el-table-column type="selection" width="42" />
         <el-table-column label="客户" width="170">
           <template #default="{ row }">
@@ -97,30 +97,48 @@
           </template>
         </el-table-column>
       </el-table>
+      <div class="pager">
+        <el-pagination
+          v-model:current-page="page"
+          v-model:page-size="pageSize"
+          :page-sizes="[20, 50, 100, 200]"
+          :total="total"
+          layout="total, sizes, prev, pager, next"
+          @current-change="load"
+          @size-change="resetAndLoad"
+        />
+      </div>
     </div>
 
     <!-- 私信确认弹窗 -->
-    <el-dialog v-model="dmDlg" title="私信触达确认" width="640px">
-      <el-alert type="error" :closable="false" show-icon
-        title="⚠️ 即将真实发送抖音私信！不可撤回。将逐条发送，已发送过的自动去重，每条间隔随机延迟。" />
-      <div class="hint" style="margin-top:8px">提示：抖音仅允许给互相关注/关注你的人发送，陌生账号通常无法送达（会如实记录为失败）。</div>
+    <el-dialog v-model="dmDlg" title="私信话术预览与触达" width="700px">
+      <el-alert v-if="assistOnly" type="warning" :closable="false" show-icon
+        title="🛡️ 当前为「AI 辅助 + 人工触达」保护模式：建议直接点击右侧「复制话术」人工发送，保护账号安全（可在系统设置关闭该模式）。" />
+      <el-alert v-else type="error" :closable="false" show-icon
+        :title="`⚠️ 即将真实发送抖音私信！不可撤回。今日配额 ${dmQuota.used}/${dmQuota.cap}，遇风控信号将自动熔断。`" />
       <el-table :data="dmPreview" size="small" height="280" style="margin-top:12px">
         <el-table-column label="昵称" width="110" prop="nickname" />
-        <el-table-column label="将发送内容" min-width="240">
+        <el-table-column label="话术内容" min-width="240">
           <template #default="{ row }">
             <el-tag v-if="row.generated" size="small" type="warning" effect="dark" style="margin-right:6px">AI</el-tag>
             <span>{{ row.message }}</span>
           </template>
         </el-table-column>
-        <el-table-column label="是否发送" width="90">
+        <el-table-column label="状态" width="70">
           <template #default="{ row }">
-            <el-tag size="small" :type="row.will_skip?'info':'success'">{{ row.will_skip?'跳过':'发送' }}</el-tag>
+            <el-tag size="small" :type="row.will_skip?'info':'success'">{{ row.will_skip?'跳过':'就绪' }}</el-tag>
+          </template>
+        </el-table-column>
+        <el-table-column label="人工辅助" width="90">
+          <template #default="{ row }">
+            <el-button link type="primary" size="small" @click="copyMsg(row.message)">复制话术</el-button>
           </template>
         </el-table-column>
       </el-table>
       <template #footer>
-        <el-button @click="dmDlg=false">取消</el-button>
-        <el-button type="primary" :loading="sending" @click="confirmSend">
+        <el-button @click="dmDlg=false">关闭</el-button>
+        <el-button type="success" plain @click="copyAllDrafts">一键复制全部就绪话术</el-button>
+        <el-button v-if="!assistOnly" type="primary" :loading="sending" @click="confirmSend">
           确认真发
         </el-button>
       </template>
@@ -135,6 +153,9 @@ import { ElMessage, ElMessageBox } from 'element-plus'
 import { Refresh, Download, Promotion, ArrowDown } from '@element-plus/icons-vue'
 
 const rows = ref([])
+const total = ref(0)
+const page = ref(1)
+const pageSize = ref(50)
 const sel = ref([])
 const level = ref('全部')
 const status = ref('')
@@ -143,13 +164,26 @@ const cnt = ref({})
 const dmDlg = ref(false)
 const dmPreview = ref([])
 const sending = ref(false)
+const assistOnly = ref(true)
+const dmQuota = ref({ used: 0, cap: 20 })
 let sendIds = []
 
+function resetAndLoad() {
+  page.value = 1
+  load()
+}
 async function load() {
-  const params = { level: level.value, status: status.value, q: q.value }
-  rows.value = await http.get('/leads', { params })
+  const params = {
+    level: level.value, status: status.value, q: q.value,
+    paged: true, limit: pageSize.value, offset: (page.value - 1) * pageSize.value,
+  }
+  const r = await http.get('/leads', { params })
+  rows.value = r.items || []
+  total.value = r.total || 0
   const s = await http.get('/dashboard/stats')
   cnt.value = s.level_dist || {}
+  assistOnly.value = s.assist_only !== false
+  dmQuota.value = { used: s.daily_dm_used ?? 0, cap: s.daily_dm_cap ?? 20 }
 }
 function onSel(v) { sel.value = v }
 function levelKey(l) { return { 高: 'high', 中: 'mid', 低: 'low' }[l] || 'low' }
@@ -159,6 +193,17 @@ function statusType(s) { return ({ 待处理: 'primary', 已私信: 'success', �
 function copyLead(r) {
   navigator.clipboard.writeText(`${r.nickname}\n${r.comment_text}`)
   ElMessage.success('已复制')
+}
+function copyMsg(msg) {
+  navigator.clipboard.writeText(msg || '')
+  ElMessage.success('已复制话术，可粘贴到抖音人工发送')
+}
+function copyAllDrafts() {
+  const ready = dmPreview.value.filter(p => !p.will_skip)
+  if (!ready.length) return ElMessage.warning('没有可复制的就绪话术')
+  const text = ready.map(p => `@${p.nickname}：${p.message}`).join('\n')
+  navigator.clipboard.writeText(text)
+  ElMessage.success(`已复制 ${ready.length} 条推荐话术，可人工逐条触达`)
 }
 function openHome(r) { window.open(`https://www.douyin.com/user/${r.sec_uid}`, '_blank') }
 
@@ -180,8 +225,9 @@ async function confirmSend() {
     // 回传 preview 文案，保证"发送即所见"（固定模板也避免随机化漂移；AI 模式复用生成结果）
     const messages = {}
     dmPreview.value.forEach(p => { messages[p.lead_id] = p.message })
-    const r = await http.post('/dm/send', { lead_ids: sendIds, confirm: true, messages })
-    ElMessage.success(`完成：成功 ${r.success}，失败 ${r.fail}，跳过 ${r.skipped}`)
+    const r = await http.post('/dm/send', { lead_ids: sendIds, confirm: true, messages }, { timeout: 0 })
+    if (r.reason && !r.success) ElMessage.warning(r.reason)
+    else ElMessage.success(`完成：成功 ${r.success}，失败 ${r.fail}，跳过 ${r.skipped}`)
     dmDlg.value = false
     load()
   } finally { sending.value = false }
@@ -189,7 +235,7 @@ async function confirmSend() {
 async function reanalyze(selected) {
   const ids = selected ? sel.value.map(x => x.id) : []
   ElMessage.info('正在调用 AI 重新打分…')
-  await http.post('/leads/reanalyze', { ids })
+  await http.post('/leads/reanalyze', { ids }, { timeout: 0 })
   ElMessage.success('打分完成')
   load()
 }
@@ -208,7 +254,11 @@ function rowCmd(c, r) {
   else if (c === 'reanalyze') reanalyze(true)
 }
 function exportXlsx() {
-  window.open(`/api/leads/export?level=${level.value}`, '_blank')
+  const params = new URLSearchParams()
+  if (level.value && level.value !== '全部') params.set('intent_level', level.value)
+  if (status.value) params.set('status', status.value)
+  const qs = params.toString()
+  window.open(`/api/export/leads${qs ? '?' + qs : ''}`, '_blank')
 }
 onMounted(load)
 </script>
@@ -220,4 +270,5 @@ onMounted(load)
 .nick { font-size: 13px; font-weight: 500; }
 .dyid { font-size: 11px; color: #909399; }
 .cmt { color: #555; }
+.pager { display: flex; justify-content: flex-end; padding: 10px 14px; border-top: 1px solid #f0f2f5; }
 </style>

@@ -1,5 +1,8 @@
 <template>
   <div class="dash">
+    <!-- 熔断冷却告警条 -->
+    <el-alert v-if="stats.cooldown?.active" type="error" :closable="false" show-icon style="margin-bottom:14px"
+      :title="`🛡️ 账号保护熔断冷却中（剩余约 ${stats.cooldown.remaining_minutes} 分钟）：${stats.cooldown.reason || '检测到风控信号'}。请在系统设置确认排查后再解除。`" />
     <!-- 统计卡片 -->
     <div class="cards">
       <div class="stat-card" v-for="c in cards" :key="c.label">
@@ -40,8 +43,13 @@
 
 <script setup>
 import { ref, onMounted, onBeforeUnmount, nextTick } from 'vue'
-import * as echarts from 'echarts'
+import * as echarts from 'echarts/core'
+import { PieChart } from 'echarts/charts'
+import { TooltipComponent, LegendComponent } from 'echarts/components'
+import { CanvasRenderer } from 'echarts/renderers'
 import http from '@/api/client'
+
+echarts.use([PieChart, TooltipComponent, LegendComponent, CanvasRenderer])
 
 const stats = ref({})
 const logs = ref([])
@@ -49,17 +57,26 @@ const logBox = ref(null)
 const chartRef = ref(null)
 let chart = null
 let es = null
+let statsTimer = null
+
+function scheduleLoadStats() {
+  if (statsTimer) return
+  statsTimer = setTimeout(() => {
+    statsTimer = null
+    loadStats()
+  }, 2000)
+}
 
 const cards = ref([])
 function buildCards() {
   const s = stats.value
   cards.value = [
-    { label: '待筛选作品', value: s.pending_videos ?? 0, icon: 'FolderOpened', color: '#5e5ce6', bg: '#eef1ff' },
+    { label: `今日采集配额`, value: `${s.daily_scrape_used ?? 0}/${s.daily_scrape_cap ?? 50}`, icon: 'FolderOpened', color: '#5e5ce6', bg: '#eef1ff' },
     { label: '监控中作品', value: s.monitoring_videos ?? 0, icon: 'Monitor', color: '#2c9cff', bg: '#e6f4ff' },
     { label: '今日新增线索', value: s.today_leads ?? 0, icon: 'TrendCharts', color: '#f87b1e', bg: '#fff4e6' },
     { label: '线索总数', value: s.total_leads ?? 0, icon: 'Pointer', color: '#f5392c', bg: '#ffeceb' },
     { label: '高意向客户', value: s.high_leads ?? 0, icon: 'Star', color: '#e6469f', bg: '#ffe6f4' },
-    { label: '已发私信', value: s.dm_sent ?? 0, icon: 'Promotion', color: '#19b15e', bg: '#e6f8ee' },
+    { label: `今日私信配额 (${s.assist_only ? '辅助模式' : '真发'})`, value: `${s.daily_dm_used ?? 0}/${s.daily_dm_cap ?? 20}`, icon: 'Promotion', color: '#19b15e', bg: '#e6f8ee' },
   ]
 }
 
@@ -98,14 +115,19 @@ function openSSE() {
       const d = JSON.parse(e.data)
       logs.value.push(d)
       if (logs.value.length > 200) logs.value.shift()
-      loadStats()
+      scheduleLoadStats()
       nextTick(() => { if (logBox.value) logBox.value.scrollTop = logBox.value.scrollHeight })
     } catch {}
   })
 }
 
-onMounted(() => { loadStats(); loadLogs(); openSSE() })
-onBeforeUnmount(() => { es && es.close(); chart && chart.dispose() })
+function onResize() { chart && chart.resize() }
+onMounted(() => { loadStats(); loadLogs(); openSSE(); window.addEventListener('resize', onResize) })
+onBeforeUnmount(() => {
+  window.removeEventListener('resize', onResize)
+  if (statsTimer) { clearTimeout(statsTimer); statsTimer = null }
+  es && es.close(); chart && chart.dispose()
+})
 </script>
 
 <style scoped>

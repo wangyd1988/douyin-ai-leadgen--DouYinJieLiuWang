@@ -45,11 +45,10 @@ def _call_deepseek(comments: list[dict]) -> Optional[dict]:
     content = llm.chat(messages, json_mode=True, max_tokens=2400)
     if not content:
         return None
-    try:
-        return json.loads(content)
-    except Exception:
-        log("【AI】DeepSeek 返回非JSON，降级关键词打分", "warn")
-        return None
+    parsed = llm.parse_json_object(content)
+    if parsed is None:
+        log("【AI】LLM 返回非JSON，降级关键词打分", "warn")
+    return parsed
 
 
 # ---------------- 关键词兜底打分（行业无关的通用意向信号）----------------
@@ -141,21 +140,30 @@ def score_comments(comments: list[Comment], use_ai: Optional[bool] = None) -> li
 
 
 def comments_to_leads(scored: list, group_id: Optional[int] = None) -> int:
-    """把打分结果写入 Lead（仅高/中意向入库；去重 sec_uid）。返回新增线索数。"""
+    """把打分结果写入 Lead（按阈值校准等级，去重 sec_uid）。返回新增线索数。"""
     hi, mid = _thresholds()
     cnt = 0
+    new_high_leads: list[dict] = []
     with Session(engine) as s:
+        dedup_lead = _get_setting(s, "dedup_lead", "1").lower() in ("1", "true", "yes")
         existing_secuids = set()
-        for lead in s.exec(select(Lead)).all():
-            existing_secuids.add(lead.sec_uid)
+        if dedup_lead:
+            for sec_uid in s.exec(select(Lead.sec_uid)).all():
+                if sec_uid:
+                    existing_secuids.add(sec_uid)
 
         for c, r in scored:
             score = int(r.get("intent_score", 0))
             level = r.get("intent_level", "否")
-            if level == "否" and score < mid:
+            # 按系统设置阈值校准高/中意向等级
+            if score >= hi:
+                level = "高"
+            elif score >= mid and level != "否":
+                level = "中"
+            if level == "否" or score < 20:
                 continue
             # 去重：同 sec_uid 已有线索则跳过
-            if c.sec_uid in existing_secuids:
+            if dedup_lead and c.sec_uid and c.sec_uid in existing_secuids:
                 continue
             video = s.get(Video, c.video_id) if c.video_id else None
             lead = Lead(
@@ -178,26 +186,51 @@ def comments_to_leads(scored: list, group_id: Optional[int] = None) -> int:
                 status="待处理",
             )
             s.add(lead)
-            existing_secuids.add(c.sec_uid)
+            if c.sec_uid:
+                existing_secuids.add(c.sec_uid)
             cnt += 1
+            if level == "高":
+                new_high_leads.append({
+                    "nickname": c.nickname,
+                    "comment_text": c.text,
+                    "intent_level": level,
+                    "intent_score": score,
+                    "source": video.title if video else "",
+                })
         s.commit()
+
+    # 高意向线索触发 webhook 通知（如配置了钉钉/飞书/企微）
+    if new_high_leads:
+        try:
+            from app.services import notify
+            for info in new_high_leads[:5]:  # 单批最多推 5 条防刷屏
+                notify.notify_new_lead(info)
+        except Exception:
+            pass
     return cnt
 
 
 def score_pending(comment_ids: Optional[list[int]] = None, use_ai: Optional[bool] = None) -> dict:
-    """对未打分的评论打分并入库线索。返回统计。"""
+    """对未打分的评论打分并入库线索，并标记 is_scored=True 避免重复消耗 LLM。"""
     with Session(engine) as s:
         stmt = select(Comment)
         if comment_ids:
             stmt = stmt.where(Comment.id.in_(comment_ids))
-        # 仅处理尚未成为线索的评论：排除已有 lead 的 comment_id
-        used = set(c for c in s.exec(select(Lead.comment_id)).all() if c)
-        comments = [c for c in s.exec(stmt).all() if c.id not in used]
+        else:
+            stmt = stmt.where(Comment.is_scored == False)  # noqa: E712
+        comments = s.exec(stmt).all()
     if not comments:
         log("【AI】没有待打分的评论", "info")
-        return {"scored": 0, "new_leads": 0}
+        return {"scored": 0, "new_leads": 0, "high": 0, "mid": 0}
     scored = score_comments(comments, use_ai=use_ai)
-    # 按 group 分组入库
+    # 标记已打分（含被判为「否」的评论，避免下次重复送 LLM）
+    scored_ids = [c.id for c in comments if c.id is not None]
+    if scored_ids:
+        with Session(engine) as s:
+            for row in s.exec(select(Comment).where(Comment.id.in_(scored_ids))).all():
+                row.is_scored = True
+                s.add(row)
+            s.commit()
     new_leads = comments_to_leads(scored)
     hi = sum(1 for _, r in scored if r.get("intent_level") == "高")
     mid = sum(1 for _, r in scored if r.get("intent_level") == "中")

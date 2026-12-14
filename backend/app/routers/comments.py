@@ -3,7 +3,7 @@ from datetime import datetime
 from typing import Optional
 from fastapi import APIRouter, Depends
 from fastapi.responses import FileResponse
-from sqlmodel import Session, select
+from sqlmodel import Session, select, func
 
 from app.db import get_session, DATA_DIR
 from app.models import Comment, Video
@@ -14,17 +14,28 @@ router = APIRouter(prefix="/api/comments", tags=["comments"])
 
 @router.get("")
 def list_comments(video_id: Optional[int] = None, q: Optional[str] = None,
-                  limit: int = 500, s: Session = Depends(get_session)):
-    stmt = select(Comment)
+                  limit: int = 500, offset: int = 0, paged: bool = False,
+                  s: Session = Depends(get_session)):
+    conds = []
     if video_id:
-        stmt = stmt.where(Comment.video_id == video_id)
+        conds.append(Comment.video_id == video_id)
     if q:
-        stmt = stmt.where(Comment.text.contains(q) | Comment.nickname.contains(q))
-    stmt = stmt.order_by(Comment.collected_at.desc()).limit(limit)
-    rows = s.exec(stmt).all()
+        conds.append(Comment.text.contains(q) | Comment.nickname.contains(q))
+    stmt = select(Comment)
+    for c in conds:
+        stmt = stmt.where(c)
+    rows = s.exec(stmt.order_by(Comment.collected_at.desc()).offset(offset).limit(limit)).all()
     # 附视频标题
-    vmap = {v.id: v.title for v in s.exec(select(Video)).all()}
-    return [{**c.dict(), "video_title": vmap.get(c.video_id, "")} for c in rows]
+    vids = {c.video_id for c in rows if c.video_id}
+    vmap = {v.id: v.title for v in s.exec(select(Video).where(Video.id.in_(vids))).all()} if vids else {}
+    items = [{**c.model_dump(), "video_title": vmap.get(c.video_id, "")} for c in rows]
+    if paged:
+        cstmt = select(func.count(Comment.id))
+        for c in conds:
+            cstmt = cstmt.where(c)
+        total = s.exec(cstmt).first() or 0
+        return {"total": total, "items": items}
+    return items
 
 
 @router.post("/{cid}/competitor")
@@ -39,8 +50,10 @@ def mark_competitor(cid: int, body: dict, s: Session = Depends(get_session)):
 @router.get("/export")
 def export_comments(video_id: Optional[int] = None, q: Optional[str] = None,
                     s: Session = Depends(get_session)):
-    """导出评论为 Excel（可按视频/关键词过滤，与列表筛选一致）。"""
+    """内存流式导出评论为 Excel（不写临时文件）。"""
+    import io
     import openpyxl
+    from fastapi.responses import StreamingResponse
     stmt = select(Comment)
     if video_id:
         stmt = stmt.where(Comment.video_id == video_id)
@@ -48,8 +61,8 @@ def export_comments(video_id: Optional[int] = None, q: Optional[str] = None,
         stmt = stmt.where(Comment.text.contains(q) | Comment.nickname.contains(q))
     stmt = stmt.order_by(Comment.collected_at.desc())
     rows = s.exec(stmt).all()
-    # 视频标题 + 作者一并带出
-    vmap = {v.id: (v.title, v.author_nickname) for v in s.exec(select(Video)).all()}
+    vids = {c.video_id for c in rows if c.video_id}
+    vmap = {v.id: (v.title, v.author_nickname) for v in s.exec(select(Video).where(Video.id.in_(vids))).all()} if vids else {}
 
     wb = openpyxl.Workbook()
     ws = wb.active
@@ -61,8 +74,12 @@ def export_comments(video_id: Optional[int] = None, q: Optional[str] = None,
         ws.append([c.text, c.nickname, c.douyin_id, vtitle, vauthor, c.ip_region,
                    c.digg_count, "是" if c.is_competitor else "",
                    c.collected_at.strftime("%Y-%m-%d %H:%M") if c.collected_at else ""])
-    path = DATA_DIR / "exports" / f"评论_{datetime.now().strftime('%Y%m%d_%H%M%S')}.xlsx"
-    path.parent.mkdir(parents=True, exist_ok=True)
-    wb.save(path)
-    log(f"【导出】已导出 {len(rows)} 条评论 → {path.name}", "info")
-    return FileResponse(path, filename=path.name)
+    buf = io.BytesIO()
+    wb.save(buf)
+    buf.seek(0)
+    log(f"【导出】已流式导出 {len(rows)} 条评论", "info")
+    return StreamingResponse(
+        buf,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": "attachment; filename=comments.xlsx"},
+    )

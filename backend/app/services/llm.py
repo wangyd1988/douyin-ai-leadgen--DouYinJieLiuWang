@@ -94,3 +94,30 @@ def chat(messages: list[dict], *, json_mode: bool = False,
     except Exception as e:
         log(f"【AI】LLM 调用失败（{cfg['provider']}/{cfg['model']}）：{e}", "warn")
         return None
+
+
+def parse_json_object(content: Optional[str]) -> Optional[dict]:
+    """容错解析 LLM 返回的 JSON 对象：自动剥离 ```json ... ``` Markdown 代码块与前后杂音。"""
+    if not content:
+        return None
+    import json
+    import re
+    txt = content.strip()
+    # 剥离 ```json ... ``` 或 ``` ... ```
+    m = re.search(r"```(?:json)?\s*([\s\S]*?)\s*```", txt, re.IGNORECASE)
+    if m:
+        txt = m.group(1).strip()
+    try:
+        obj = json.loads(txt)
+        return obj if isinstance(obj, dict) else None
+    except Exception:
+        pass
+    # 兜底：截取最外层 { ... }
+    start, end = txt.find("{"), txt.rfind("}")
+    if start != -1 and end > start:
+        try:
+            obj = json.loads(txt[start:end + 1])
+            return obj if isinstance(obj, dict) else None
+        except Exception:
+            pass
+    return None

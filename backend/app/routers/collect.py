@@ -10,7 +10,8 @@ router = APIRouter(prefix="/api/collect", tags=["collect"])
 @router.post("/keyword")
 async def collect_keyword(payload: CollectKeywordIn):
     return await pipeline.collect_keyword(
-        payload.keywords, payload.per_count, payload.group_id)
+        payload.keywords, payload.per_count, payload.group_id,
+        time_range=payload.time_range, duration=payload.duration, sort=payload.sort)
 
 
 @router.post("/links")

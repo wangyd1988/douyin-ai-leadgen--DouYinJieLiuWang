@@ -7,15 +7,15 @@
       <el-input-number v-model="f.min_comment" :min="0" placeholder="最低评论" controls-position="right" style="width:130px" />
       <el-input-number v-model="f.days" :min="0" placeholder="N天内" controls-position="right" style="width:110px" />
       <el-button type="primary" @click="runFilter">筛选</el-button>
-      <el-button @click="loadAll">全部待筛选</el-button>
-      <span class="cnt">共 {{ rows.length }} 条</span>
+      <el-button @click="resetAndLoad">全部待筛选</el-button>
+      <span class="cnt">共 {{ total }} 条</span>
       <div style="flex:1"></div>
       <el-button :disabled="!sel.length" @click="toMonitor">转入监控库 ({{ sel.length }})</el-button>
       <el-button :disabled="!sel.length" @click="delSel">删除</el-button>
     </div>
 
     <div class="card" style="padding:0">
-      <el-table :data="rows" @selection-change="onSel" height="calc(100vh - 250px)">
+      <el-table :data="rows" @selection-change="onSel" height="calc(100vh - 300px)">
         <el-table-column type="selection" width="42" />
         <el-table-column label="作品" min-width="280">
           <template #default="{ row }">
@@ -39,6 +39,17 @@
           </template>
         </el-table-column>
       </el-table>
+      <div class="pager" v-if="!filtered">
+        <el-pagination
+          v-model:current-page="page"
+          v-model:page-size="pageSize"
+          :page-sizes="[20, 50, 100]"
+          :total="total"
+          layout="total, sizes, prev, pager, next"
+          @current-change="loadAll"
+          @size-change="resetAndLoad"
+        />
+      </div>
     </div>
   </div>
 </template>
@@ -49,11 +60,28 @@ import http from '@/api/client'
 import { ElMessage, ElMessageBox } from 'element-plus'
 
 const rows = ref([])
+const total = ref(0)
+const page = ref(1)
+const pageSize = ref(50)
+const filtered = ref(false)
 const sel = ref([])
 const f = ref({ title_kw: '', author_kw: '', min_digg: null, min_comment: null, days: null })
 
-async function loadAll() { rows.value = await http.get('/videos', { params: { status: '待筛选' } }) }
-async function runFilter() { rows.value = await http.post('/videos/filter', f.value) }
+function resetAndLoad() { page.value = 1; loadAll() }
+async function loadAll() {
+  filtered.value = false
+  const r = await http.get('/videos', {
+    params: { status: '待筛选', paged: true, limit: pageSize.value, offset: (page.value - 1) * pageSize.value },
+  })
+  rows.value = r.items || []
+  total.value = r.total || 0
+}
+async function runFilter() {
+  filtered.value = true
+  const list = await http.post('/videos/filter', f.value)
+  rows.value = list || []
+  total.value = rows.value.length
+}
 function onSel(v) { sel.value = v }
 function fmt(t) { return t ? new Date(t * 1000).toLocaleDateString() : '-' }
 function open(r) { if (r.video_url) window.open(r.video_url, '_blank') }
@@ -75,4 +103,5 @@ onMounted(loadAll)
 .filter { display: flex; gap: 8px; align-items: center; margin-bottom: 12px; flex-wrap: wrap; }
 .cnt { color:#909399; font-size:13px; }
 .vtitle { font-size: 13px; } .vmeta { font-size: 12px; color:#909399; margin-top:2px; }
+.pager { display: flex; justify-content: flex-end; padding: 10px 14px; border-top: 1px solid #f0f2f5; }
 </style>

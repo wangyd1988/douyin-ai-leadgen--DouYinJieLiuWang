@@ -11,18 +11,28 @@ from app.db import engine
 
 # ---------------- 运行日志 + 事件总线 ----------------
 class EventBus:
-    """简单的内存事件总线，用于 SSE 推送运行日志。"""
+    """简单的线程安全内存事件总线，用于 SSE 推送运行日志。"""
     def __init__(self) -> None:
-        self._subscribers: list[asyncio.Queue] = []
+        self._subscribers: list[tuple[Optional[asyncio.AbstractEventLoop], asyncio.Queue]] = []
 
     def subscribe(self) -> asyncio.Queue:
         q: asyncio.Queue = asyncio.Queue(maxsize=200)
-        self._subscribers.append(q)
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            loop = None
+        self._subscribers.append((loop, q))
         return q
 
     def unsubscribe(self, q: asyncio.Queue) -> None:
-        if q in self._subscribers:
-            self._subscribers.remove(q)
+        self._subscribers = [(lp, item) for lp, item in self._subscribers if item is not q]
+
+    @staticmethod
+    def _safe_put(q: asyncio.Queue, payload: str) -> None:
+        try:
+            q.put_nowait(payload)
+        except asyncio.QueueFull:
+            pass
 
     def publish(self, message: str, level: str = "info") -> None:
         # 写数据库（同步）
@@ -33,15 +43,18 @@ class EventBus:
                 s.commit()
         except Exception:
             pass
-        # 推给 SSE 订阅者
+        # 推给 SSE 订阅者（支持从工作线程安全投递到事件循环）
         payload = json.dumps({
             "level": level, "message": message,
             "time": datetime.now().strftime("%H:%M:%S"),
         }, ensure_ascii=False)
-        for q in list(self._subscribers):
+        for loop, q in list(self._subscribers):
             try:
-                q.put_nowait(payload)
-            except asyncio.QueueFull:
+                if loop and not loop.is_closed():
+                    loop.call_soon_threadsafe(self._safe_put, q, payload)
+                else:
+                    self._safe_put(q, payload)
+            except Exception:
                 pass
 
 
@@ -56,7 +69,8 @@ def log(msg: str, level: str = "info") -> None:
 class CollectKeywordIn(BaseModel):
     keywords: list[str]
     per_count: int = 20
-    time_range: str = "不限"      # 不限/一天内/七天内/...
+    time_range: str = "不限"      # 不限/一天内/七天内/半年内
+    duration: str = "不限"        # 不限/1分钟以内/1-5分钟/5分钟以上
     sort: str = "综合排序"        # 综合排序/最新发布/最多点赞
     group_id: Optional[int] = None
 

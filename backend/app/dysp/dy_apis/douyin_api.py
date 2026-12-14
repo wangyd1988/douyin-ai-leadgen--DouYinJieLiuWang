@@ -108,7 +108,8 @@ class DouyinAPI:
                          auth.msToken)
         params.with_a_bogus()
         resp = requests.get(f'{DouyinAPI.douyin_url}{api}', headers=headers.get(), cookies=auth.cookie,
-                            params=params.get(), verify=False)
+                            params=params.get(), proxies=kwargs.get("proxies"),
+                            timeout=kwargs.get("timeout", 20), verify=False)
         return json.loads(resp.text)
 
     @staticmethod
@@ -220,7 +221,8 @@ class DouyinAPI:
         params.add_param("msToken", auth.msToken)
         params.with_a_bogus()
         resp = requests.get(f'{DouyinAPI.douyin_url}{api}', headers=headers.get(), cookies=auth.cookie,
-                            params=params.get(), verify=False)
+                            params=params.get(), proxies=kwargs.get("proxies"),
+                            timeout=kwargs.get("timeout", 20), verify=False)
         resp_json = json.loads(resp.text)
         return resp_json
 
@@ -299,7 +301,8 @@ class DouyinAPI:
         params.add_param("msToken", auth.msToken)
         params.with_a_bogus()
         resp = requests.get(f'{DouyinAPI.douyin_url}{api}', headers=headers.get(), cookies=auth.cookie,
-                            params=params.get(), verify=False)
+                            params=params.get(), proxies=kwargs.get("proxies"),
+                            timeout=kwargs.get("timeout", 20), verify=False)
         resp_json = json.loads(resp.text)
         return resp_json
 
@@ -390,7 +393,8 @@ class DouyinAPI:
         # 旧的 with_a_bogus(按根路径 / 签名) 会被判 status_msg=blocked。
         params.add_param('a_bogus', generate_a_bogus_pure(api, splice_url(params.get())))
         resp = requests.get(f'{DouyinAPI.douyin_url}{api}', headers=headers.get(), cookies=auth.cookie,
-                            params=params.get(), verify=False)
+                            params=params.get(), proxies=kwargs.get("proxies"),
+                            timeout=kwargs.get("timeout", 20), verify=False)
         return json.loads(resp.text)
 
     @staticmethod
@@ -458,7 +462,8 @@ class DouyinAPI:
         # 综合搜索风控(antispam_check)只认新算法签名：纯算 a_bogus（Python 原生执行 bdms VMP）
         params.add_param('a_bogus', generate_a_bogus_pure(api, splice_url(params.get())))
         resp = requests.get(f'{DouyinAPI.douyin_url}{api}', headers=headers.get(), cookies=auth.cookie,
-                            params=params.get(), verify=False)
+                            params=params.get(), proxies=kwargs.get("proxies"),
+                            timeout=kwargs.get("timeout", 20), verify=False)
         return json.loads(resp.text)
 
     @staticmethod

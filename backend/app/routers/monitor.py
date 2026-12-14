@@ -2,7 +2,7 @@
 import json
 from typing import Optional
 from fastapi import APIRouter, Depends, HTTPException
-from sqlmodel import Session, select
+from sqlmodel import Session, select, func
 
 from app.db import get_session
 from app.models import Group, Video, Comment, Lead, SmartPlan
@@ -55,15 +55,25 @@ def monitor_videos(group_id: Optional[int] = None, s: Session = Depends(get_sess
     # 监控中 排在已暂停之前，再按采集时间倒序
     stmt = stmt.order_by((Video.status == "监控中").desc(), Video.collected_at.desc())
     videos = s.exec(stmt).all()
-    # 统计每个视频的评论数/线索数
+    vids = [v.id for v in videos if v.id is not None]
+    # 聚合统计每个视频的评论数/线索数（避免 N+1 查询）
+    cmt_counts = dict(
+        s.exec(select(Comment.video_id, func.count(Comment.id))
+               .where(Comment.video_id.in_(vids))
+               .group_by(Comment.video_id)).all()
+    ) if vids else {}
+    lead_counts = dict(
+        s.exec(select(Lead.video_id, func.count(Lead.id))
+               .where(Lead.video_id.in_(vids))
+               .group_by(Lead.video_id)).all()
+    ) if vids else {}
     out = []
     for v in videos:
-        c = s.exec(select(Comment).where(Comment.video_id == v.id)).all()
-        leads = s.exec(select(Lead).where(Lead.video_id == v.id)).all()
         out.append({
             "id": v.id, "aweme_id": v.aweme_id, "title": v.title,
             "author_nickname": v.author_nickname, "source": v.source, "status": v.status,
-            "comment_count_db": len(c), "lead_count": len(leads),
+            "comment_count_db": cmt_counts.get(v.id, 0),
+            "lead_count": lead_counts.get(v.id, 0),
             "monitor_rounds": v.monitor_rounds,
             "last_mined_at": v.last_mined_at.isoformat() if v.last_mined_at else None,
             "video_url": v.video_url, "group_id": v.group_id,

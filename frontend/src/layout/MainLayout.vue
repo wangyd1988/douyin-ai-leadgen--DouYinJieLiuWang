@@ -27,6 +27,11 @@
           <div class="page-sub">{{ subtitle }}</div>
         </div>
         <div class="topbar-right">
+          <el-tag
+            :type="safetyTag.type" effect="light" style="cursor:pointer"
+            @click="$router.push('/settings')">
+            {{ safetyTag.label }}
+          </el-tag>
           <el-tag :type="loginStatus === '已登录' ? 'success' : (loginStatus === '未登录' ? 'info' : 'warning')" effect="light">
             抖音：{{ loginStatus }}
           </el-tag>
@@ -52,7 +57,7 @@
 </template>
 
 <script setup>
-import { ref, computed, onMounted } from 'vue'
+import { ref, computed, onMounted, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import http from '@/api/client'
 import { ElMessage } from 'element-plus'
@@ -66,6 +71,15 @@ const menus = [
   { path: '/monitor', title: '监控优化', icon: 'Monitor' },
   { path: '/leads', title: '线索管理', icon: 'Pointer' },
   { path: '/comments', title: '评论管理', icon: 'ChatDotRound' },
+  { path: '/messages', title: '消息管理', icon: 'Message' },
+  { path: '/accounts', title: '账号管理', icon: 'User' },
+  { path: '/proxy', title: '代理管理', icon: 'Connection' },
+  { path: '/auto-reply', title: '自动回复', icon: 'ChatLineSquare' },
+  { path: '/cards', title: '卡片管理', icon: 'Postcard' },
+  { path: '/broadcast', title: '广播管理', icon: 'Promotion' },
+  { path: '/sensitive-words', title: '敏感词管理', icon: 'Lock' },
+  { path: '/live-monitor', title: '直播监控', icon: 'VideoCamera' },
+  { path: '/fan-group', title: '粉丝群监控', icon: 'UserFilled' },
   { path: '/settings', title: '系统设置', icon: 'Setting' },
 ]
 const subtitle = computed(() => ({
@@ -75,13 +89,37 @@ const subtitle = computed(() => ({
   monitor: '管理监控作品与智能计划',
   leads: 'AI 识别的意向客户，支持私信触达',
   comments: '全部采集评论留存与分析',
+  messages: '私信会话管理：查看会话、消息，发送回复',
+  accounts: '私信账号 Cookie 池：多账号管理、检测、激活',
+  proxy: '代理池管理：代理增删、连通性检测',
+  'auto-reply': '自动回复规则：关键词/正则匹配，收到私信自动回复',
+  cards: '私信图文卡片管理：创建、编辑、删除卡片',
+  broadcast: '广播/群发计划：创建计划、启动/暂停、查看日志',
+  'sensitive-words': '敏感词管理：拦截/替换敏感词，支持文本检测',
+  'live-monitor': '直播间监控：实时监听直播间弹幕，识别意向客户',
+  'fan-group': '粉丝群监控：实时监听粉丝群消息，识别意向客户',
   settings: '挖掘深度、去重、话术、DeepSeek 配置',
 }[route.name] || ''))
 
 const loginStatus = ref('检测中…')
 const checking = ref(false)
 const loginDlg = ref(false)
+const safetyState = ref({ assist_only: true, cooldown: { active: false } })
+const safetyTag = computed(() => {
+  if (safetyState.value.cooldown?.active) {
+    return { type: 'danger', label: `⚠️ 熔断冷却中 (${safetyState.value.cooldown.remaining_minutes}m)` }
+  }
+  if (safetyState.value.assist_only) {
+    return { type: 'success', label: '🛡️ 人工辅助保护模式' }
+  }
+  return { type: 'warning', label: '⚡ 自动外发已开启' }
+})
 
+async function refreshSafety() {
+  try {
+    safetyState.value = await http.get('/safety/status')
+  } catch {}
+}
 async function refreshStatus() {
   try {
     const r = await http.get('/auth/status')
@@ -102,7 +140,8 @@ async function doLogin() {
   ElMessage.success('已打开浏览器，请扫码登录')
 }
 
-onMounted(refreshStatus)
+onMounted(() => { refreshStatus(); refreshSafety() })
+watch(() => route.path, () => { refreshSafety() })
 </script>
 
 <style scoped>
@@ -114,7 +153,7 @@ onMounted(refreshStatus)
 .logo { display: flex; align-items: center; gap: 10px; padding: 18px 16px; }
 .logo-icon { font-size: 26px; }
 .logo-text .t1 { color: #fff; font-size: 15px; font-weight: 600; }
-.menu { flex: 1; padding: 8px 10px; display: flex; flex-direction: column; gap: 2px; }
+.menu { flex: 1; padding: 8px 10px; display: flex; flex-direction: column; gap: 2px; overflow-y: auto; min-height: 0; }
 .menu-item {
   display: flex; align-items: center; gap: 10px; padding: 11px 14px;
   border-radius: 8px; color: #b7b9cc; text-decoration: none; font-size: 14px;

@@ -8,16 +8,17 @@ import os
 import sys
 import tempfile
 from pathlib import Path
+from unittest.mock import patch
 
 if "app.config" not in sys.modules:
     _tmp = Path(tempfile.mkdtemp(prefix="leadgen-tests-"))
     os.environ["APP_DATA_DIR"] = str(_tmp)
     os.environ["DATABASE_URL"] = f"sqlite:///{_tmp / 'test.db'}"
     TEST_DATA_DIR = _tmp
-else:  # app 已被导入时以其实际数据目录为准（仍应为临时目录）
-    from app.config import DATA_DIR
-
-    TEST_DATA_DIR = DATA_DIR
+    with patch("dotenv.load_dotenv", return_value=False):
+        import app.config
+else:
+    raise RuntimeError("必须先导入 tests.helpers，拒绝在未隔离的应用配置上运行测试")
 
 
 def reset_db():
@@ -27,6 +28,8 @@ def reset_db():
 
     from app.db import engine
 
+    if Path(engine.url.database).resolve() != (TEST_DATA_DIR / "test.db").resolve():
+        raise RuntimeError("拒绝重建临时测试库以外的数据库")
     SQLModel.metadata.drop_all(engine)
     SQLModel.metadata.create_all(engine)
     return engine

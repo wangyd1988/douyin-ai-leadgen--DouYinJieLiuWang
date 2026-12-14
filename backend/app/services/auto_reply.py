@@ -165,7 +165,7 @@ async def start_message_polling():
             max_consec = gcfg["max_consecutive_fails"]
             try:
                 acc = message_service._get_active_account()
-                my_uid = str(acc["uid"]) if acc else ""
+                my_uid = str(acc.get("uid") or "").strip() if acc else ""
                 convs = await asyncio.to_thread(message_service.fetch_conversations)
                 target_convs = _select_poll_conversations(convs, gcfg["max_convs_per_poll"])
                 for idx, c in enumerate(target_convs):
@@ -191,16 +191,23 @@ async def start_message_polling():
                                         "info",
                                     )
                                     continue
-                                log(f"【自动回复】回复会话 {conv_id[:20]}…", "info")
+                                participant = str(c.get("participant_uid") or "").strip()
+                                if (not my_uid or not participant or participant != sender_uid
+                                        or safety_guard.is_blacklisted_target(participant, c.get("participant_sec_uid", ""))):
+                                    log("【自动回复】接收人未确认或已在黑名单，已阻止发送", "warn")
+                                    continue
                                 res = await asyncio.to_thread(
                                     message_service.send_message,
                                     conv_id, result["reply_content"],
+                                    auto_sender_uid=sender_uid,
                                 )
                                 if res.get("ok"):
                                     consecutive_fails = 0
                                 else:
                                     err = str(res.get("error") or "")
                                     log(f"【自动回复】发送失败：{err}", "warn")
+                                    if res.get("review_required") or res.get("blocked") or res.get("busy"):
+                                        return
                                     if res.get("rate_limited") or res.get("quota_exceeded"):
                                         break
                                     if safety_guard.get_cooldown_status()["active"]:
@@ -222,6 +229,9 @@ async def start_message_polling():
                                 break
                             except asyncio.TimeoutError:
                                 pass
+            except safety_guard.SafetyStateError as e:
+                log(f"【自动回复·护栏】{e}，立即停止轮询", "error")
+                break
             except safety_guard.RiskControlTripped as e:
                 log(f"【自动回复·护栏】拉取消息命中风控（{e}），立即停止轮询", "error")
                 break

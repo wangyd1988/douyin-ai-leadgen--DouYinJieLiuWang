@@ -103,8 +103,10 @@
 
     <div class="card" style="margin-top:14px">
       <div class="card-title">🛡️ 账号安全护栏与合规保护</div>
+      <el-alert v-if="s.safety_outbound_review_required" type="error" :closable="false" show-icon
+        title="有发送记录正在处理或待人工核实，已暂停其他外发。解除冷却不会清除这些记录，请勿重试。" />
       <el-alert v-if="s.safety_cooldown?.active" type="error" :closable="false" show-icon style="margin-top:10px"
-        :title="`当前处于风控熔断冷却保护期（剩余约 ${s.safety_cooldown.remaining_minutes} 分钟，原因：${s.safety_cooldown.reason || '检测到风控信号'}）`">
+        :title="s.safety_cooldown.manual_stop ? s.safety_cooldown.reason : `当前处于风控熔断冷却保护期（剩余约 ${s.safety_cooldown.remaining_minutes} 分钟，原因：${s.safety_cooldown.reason || '检测到风控信号'}）`">
         <template #default>
           <el-button size="small" type="danger" plain style="margin-top:6px" @click="clearCooldown">确认已排查，手动解除冷却</el-button>
         </template>
@@ -182,8 +184,8 @@
           </div>
         </el-form-item>
         <el-form-item label="跳过无数字 UID 目标">
-          <el-switch v-model="s.safety_skip_missing_uid" />
-          <span class="hint" style="margin-left:10px">推荐开启：自动发信/群发时跳过无已采集数字 UID 的目标，避免触发高风险 /profile/other 解析</span>
+          <el-switch :model-value="true" disabled />
+          <span class="hint" style="margin-left:10px">无法在本地确认接收人时，禁止自动外发。</span>
         </el-form-item>
         <el-form-item label="采集礼貌间隔(秒)">
           <div style="display:flex;align-items:center;gap:8px">
@@ -205,6 +207,7 @@ import http from '@/api/client'
 import { ElMessage, ElMessageBox } from 'element-plus'
 
 const s = ref({})
+const loaded = ref(false)
 const testing = ref(false)
 const aiResult = ref(null)
 const apiKey = ref('')
@@ -247,6 +250,7 @@ async function fetchModels() {
 }
 
 async function load() {
+  loaded.value = false
   s.value = await http.get('/settings')
   apiKey.value = ''   // 输入框留空，靠 placeholder 显示已配置掩码
   // el-input-number 需要数字，GET 返回的是字符串
@@ -268,9 +272,9 @@ async function load() {
   s.value.safety_max_videos_per_keyword = Number(s.value.safety_max_videos_per_keyword) || 20
   s.value.safety_auto_reply_poll_sec = Number(s.value.safety_auto_reply_poll_sec) || 60
   s.value.safety_max_convs_per_poll = Number(s.value.safety_max_convs_per_poll) || 5
-  s.value.safety_skip_missing_uid = s.value.safety_skip_missing_uid !== false
   s.value.safety_scrape_delay_min = Number(s.value.safety_scrape_delay_min ?? 3)
   s.value.safety_scrape_delay_max = Number(s.value.safety_scrape_delay_max ?? 6)
+  loaded.value = true
 }
 async function onAssistToggle(val) {
   if (val === false) {
@@ -293,11 +297,15 @@ async function clearCooldown() {
       { type: 'warning', confirmButtonText: '确认解除', cancelButtonText: '继续冷却' }
     )
   } catch { return }
-  await http.post('/safety/clear-cooldown')
-  ElMessage.success('已解除熔断冷却期')
+  const result = await http.post('/safety/clear-cooldown')
   await load()
+  if (result?.ok !== true || s.value.safety_cooldown?.active !== false) {
+    return ElMessage.error('未确认解除熔断，请核实安全状态')
+  }
+  ElMessage.success('已解除熔断冷却期')
 }
 async function save() {
+  if (!loaded.value) return ElMessage.error('尚未读取安全设置，禁止保存')
   const settings = {
     collect_keywords: s.value.collect_keywords, competitor_authors: s.value.competitor_authors,
     dm_template: s.value.dm_template, mine_first_count: s.value.mine_first_count,
@@ -325,7 +333,6 @@ async function save() {
     safety_max_keywords_per_run: s.value.safety_max_keywords_per_run,
     safety_max_links_per_run: s.value.safety_max_links_per_run,
     safety_max_videos_per_keyword: s.value.safety_max_videos_per_keyword,
-    safety_skip_missing_uid: !!s.value.safety_skip_missing_uid,
     safety_auto_reply_poll_sec: s.value.safety_auto_reply_poll_sec,
     safety_max_convs_per_poll: s.value.safety_max_convs_per_poll,
     safety_scrape_delay_min: s.value.safety_scrape_delay_min,

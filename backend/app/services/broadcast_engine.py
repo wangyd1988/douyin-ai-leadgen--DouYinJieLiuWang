@@ -10,7 +10,6 @@ import asyncio
 import json
 import random
 from datetime import datetime, timezone
-from typing import Optional
 
 from sqlmodel import Session, select
 
@@ -23,6 +22,11 @@ _running_tasks: dict[int, asyncio.Task] = {}
 _pause_events: dict[int, asyncio.Event] = {}
 
 
+def is_running(plan_id: int) -> bool:
+    task = _running_tasks.get(plan_id)
+    return task is not None and not task.done()
+
+
 def _render_message(template: str, nickname: str = "") -> str:
     """渲染话术模板，支持 {nickname} 变量。"""
     return template.replace("{nickname}", nickname or "您")
@@ -31,7 +35,6 @@ def _render_message(template: str, nickname: str = "") -> str:
 def _get_targets(plan: BroadcastPlan, s: Session) -> list[dict]:
     """根据计划获取发送目标列表（跨渠道统一去重 + 跳过黑名单 + 按护栏跳过缺失数字 uid 目标）。"""
     from app.services import safety_guard
-    skip_no_uid = safety_guard.get_guard_config()["skip_missing_uid"]
     targets = []
     if plan.target_type == "线索":
         leads = s.exec(select(Lead).where(
@@ -43,7 +46,7 @@ def _get_targets(plan: BroadcastPlan, s: Session) -> list[dict]:
                 continue
             if safety_guard.is_blacklisted_target(uid=u, sec_uid=su):
                 continue
-            if skip_no_uid and not u.isdigit():
+            if not safety_guard.valid_target_uid(u):
                 continue
             targets.append({
                 "uid": u,
@@ -64,18 +67,18 @@ def _get_targets(plan: BroadcastPlan, s: Session) -> list[dict]:
                     continue
                 if safety_guard.is_blacklisted_target(uid=u, sec_uid=u):
                     continue
-                if skip_no_uid and not u.isdigit():
+                if not safety_guard.valid_target_uid(u):
                     continue
                 targets.append({"uid": u, "sec_uid": "", "nickname": u, "lead_id": None})
-        except Exception:
-            pass
+        except json.JSONDecodeError as exc:
+            raise ValueError("广播目标列表无效，已停止") from exc
     return targets
 
 
 async def start_plan(plan_id: int) -> dict:
     """校验安全护栏、全局外发单飞互斥锁与模板后后台启动广播计划，立即返回。"""
     from app.services import safety_guard
-    if plan_id in _running_tasks and not _running_tasks[plan_id].done():
+    if is_running(plan_id):
         return {"ok": False, "busy": True, "error": "计划正在发送中"}
 
     if safety_guard.get_outbound_owner() is not None:
@@ -115,9 +118,8 @@ async def start_plan(plan_id: int) -> dict:
     except Exception as e:
         return {"ok": False, "error": str(e)}
 
-    owner = f"broadcast:{plan_id}"
-    got_lock, lock_msg = safety_guard.try_acquire_outbound(owner)
-    if not got_lock:
+    token, lock_msg = safety_guard.try_acquire_outbound(f"broadcast:{plan_id}")
+    if token is None:
         return {"ok": False, "busy": True, "error": lock_msg}
 
     launched = False
@@ -138,39 +140,28 @@ async def start_plan(plan_id: int) -> dict:
 
         ev = asyncio.Event()
         _pause_events[plan_id] = ev
-        task = asyncio.create_task(_run_plan(plan_id, ev, owner))
+        task = asyncio.create_task(_run_plan(plan_id, ev))
+        task.add_done_callback(lambda _: safety_guard.release_outbound(token))
         _running_tasks[plan_id] = task
         launched = True
         log(f"【广播】计划 #{plan_id} 已后台启动：待发 {len(targets)} 个目标", "info")
         return {"ok": True, "status": "发送中", "targets": len(targets)}
     finally:
         if not launched:
-            safety_guard.release_outbound(owner)
+            safety_guard.release_outbound(token)
 
 
 async def _send_target(target: dict, msg: str) -> tuple[bool, str]:
-    from app.services import dm_api, safety_guard
-    uid_str = target.get("uid", "").strip()
-    uid = int(uid_str) if uid_str.isdigit() else None
-    if uid is None:
-        if safety_guard.get_guard_config()["skip_missing_uid"]:
-            return False, "缺少已采集数字 uid，已按护栏跳过高风险 /profile/other 解析"
-        sec_uid = target.get("sec_uid", "").strip()
-        if not sec_uid:
-            return False, "目标缺少有效数字 uid 与 sec_uid"
-        try:
-            uid, _ = await asyncio.to_thread(dm_api.resolve_uid, sec_uid)
-        except Exception as e:
-            return False, f"解析 uid 失败: {e}"
-    return await asyncio.to_thread(dm_api.send_message, uid, msg)
+    from app.services import dm_api
+    return await asyncio.to_thread(dm_api.send_message, int(target["uid"]), msg)
 
 
-async def _run_plan(plan_id: int, pause_event: asyncio.Event, owner: str = "") -> None:
+async def _run_plan(plan_id: int, pause_event: asyncio.Event) -> None:
     """后台发送循环（短事务 + 逐条安全护栏复核 + 可即时暂停）。"""
     from app.services import safety_guard
     plan_name = f"#{plan_id}"
-    sent = success = fail = consecutive_fails = 0
-    paused = False
+    sent = success = fail = 0
+    paused = True
     targets: list[dict] = []
     try:
         with Session(engine) as s:
@@ -203,28 +194,23 @@ async def _run_plan(plan_id: int, pause_event: asyncio.Event, owner: str = "") -
         max_consec = safety_guard.get_guard_config()["max_consecutive_fails"]
         for i, target in enumerate(targets):
             if pause_event.is_set():
-                paused = True
                 break
             if sent >= daily_limit:
                 log(f"【广播】计划「{plan_name}」达到计划每日上限 {daily_limit}，停止本轮", "warn")
                 break
             if safety_guard.is_assist_only():
                 log("【广播·护栏】运行中途已开启「AI 辅助 + 人工触达」模式，自动暂停计划", "warn")
-                paused = True
                 break
             if safety_guard.get_cooldown_status()["active"]:
                 log("【广播·护栏】检测到熔断冷却保护期已激活，自动暂停计划", "warn")
-                paused = True
                 break
             in_hours, hours_msg = safety_guard.check_active_hours()
             if not in_hours:
                 log(f"【广播·护栏】{hours_msg}，已自动暂停计划", "warn")
-                paused = True
                 break
             ok_quota, q_msg = safety_guard.check_dm_quotas()
             if not ok_quota:
                 log(f"【广播·护栏】{q_msg}，已自动暂停计划", "warn")
-                paused = True
                 break
             if safety_guard.already_contacted(target.get("uid", ""), target.get("sec_uid", "")) or \
                safety_guard.is_blacklisted_target(target.get("uid", ""), target.get("sec_uid", "")):
@@ -252,78 +238,54 @@ async def _run_plan(plan_id: int, pause_event: asyncio.Event, owner: str = "") -
                 log(f"【广播】跳过 {target.get('nickname') or target.get('uid')}：{blocked}", "warn")
                 continue
 
+            row = BroadcastLog(
+                plan_id=plan_id,
+                account_id=acc["id"] if acc else None,
+                account_nickname=acc["nickname"] if acc else "默认",
+                target_uid=target["uid"], target_nickname=target.get("nickname", ""),
+                message=clean_msg[:200],
+            )
+            try:
+                safety_guard.reserve_outbound(row, lead_id=target["lead_id"], sec_uid=target["sec_uid"])
+            except safety_guard.OutboundStopped as exc:
+                log(f"【广播·护栏】{exc}", "error")
+                break
             try:
                 ok, reason = await _send_target(target, clean_msg)
-            except Exception as e:
-                ok, reason = False, str(e)
-
-            sent += 1
-            if ok:
-                success += 1
-                consecutive_fails = 0
-                safety_guard.record_dm_sent()
-            else:
-                fail += 1
-                consecutive_fails += 1
-
-            with Session(engine) as s:
-                s.add(BroadcastLog(
-                    plan_id=plan_id,
-                    account_id=acc["id"] if acc else None,
-                    account_nickname=acc["nickname"] if acc else "默认",
-                    target_uid=target.get("uid") or target.get("sec_uid", ""),
-                    target_nickname=target.get("nickname", ""),
-                    message=clean_msg[:200],
-                    status="成功" if ok else "失败",
-                    error="" if ok else reason[:200],
-                    sent_at=datetime.now(timezone.utc) if ok else None,
-                ))
-                if ok and target.get("lead_id"):
-                    ld = s.get(Lead, target["lead_id"])
-                    if ld:
-                        ld.status = "已私信"
-                        ld.dm_sent_at = datetime.now(timezone.utc)
-                        s.add(ld)
-                p = s.get(BroadcastPlan, plan_id)
-                if p:
-                    p.total_sent += 1
-                    if ok:
-                        p.total_success += 1
-                    else:
-                        p.total_fail += 1
-                    s.add(p)
-                s.commit()
-
-            if not ok and safety_guard.is_circuit_breaker_enabled() and (
-                safety_guard.detect_risk_signal(reason) or consecutive_fails >= max_consec
-            ):
-                why = reason if safety_guard.detect_risk_signal(reason) else f"连续失败 {consecutive_fails} 次（{reason}）"
-                safety_guard.trip_circuit_breaker("广播群发", why)
-                paused = True
+                if ok is not True:
+                    raise safety_guard.ReviewRequired(reason)
+                safety_guard.finish_outbound(row, lead_id=target["lead_id"])
+            except (OSError, RuntimeError, ValueError, TypeError) as exc:
+                log(f"【广播·护栏】{safety_guard.REVIEW_REASON}", "error")
+                if safety_guard.is_circuit_breaker_enabled() and (
+                    safety_guard.detect_risk_signal(str(exc)) or max_consec == 1
+                ):
+                    safety_guard.trip_circuit_breaker("广播群发", str(exc))
                 break
+            sent += 1
+            success += 1
 
             if i < len(targets) - 1 and sent < daily_limit:
                 delay = random.randint(iv_min, iv_max)
                 try:
                     await asyncio.wait_for(pause_event.wait(), timeout=delay)
-                    paused = True
                     break
                 except asyncio.TimeoutError:
                     pass
+        else:
+            paused = pause_event.is_set()
+    except safety_guard.SafetyStateError as exc:
+        log(f"【广播·护栏】{exc}，已暂停计划", "error")
     finally:
         _running_tasks.pop(plan_id, None)
         _pause_events.pop(plan_id, None)
-        if owner:
-            safety_guard.release_outbound(owner)
         with Session(engine) as s:
             p = s.get(BroadcastPlan, plan_id)
             if p:
                 if paused or p.status == "已暂停":
                     p.status = "已暂停"
-                elif sent + fail >= len(targets):
-                    p.status = "已完成"
                 else:
-                    p.status = "已暂停"
+                    p.status = "已完成"
                 s.add(p); s.commit()
         log(f"【广播】计划「{plan_name}」结束（{'已暂停' if paused else '完成'}）：发送 {sent}，成功 {success}，失败 {fail}", "info")
 

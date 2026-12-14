@@ -65,6 +65,10 @@ def _migrate() -> None:
     from sqlalchemy import text
 
     with engine.begin() as conn:
+        dm_cols = {r[1] for r in conn.execute(text("PRAGMA table_info(dmlog)"))}
+        if "target_uid" not in dm_cols:
+            # 旧会话日志的 sec_uid 可能是会话号，不能据此推断接收人。
+            conn.execute(text("ALTER TABLE dmlog ADD COLUMN target_uid TEXT NOT NULL DEFAULT ''"))
         lead_cols = {r[1] for r in conn.execute(text("PRAGMA table_info(lead)"))}
         if "uid" not in lead_cols:
             conn.execute(text("ALTER TABLE lead ADD COLUMN uid TEXT DEFAULT ''"))

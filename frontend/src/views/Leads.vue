@@ -226,7 +226,8 @@ async function confirmSend() {
     const messages = {}
     dmPreview.value.forEach(p => { messages[p.lead_id] = p.message })
     const r = await http.post('/dm/send', { lead_ids: sendIds, confirm: true, messages }, { timeout: 0 })
-    if (r.reason && !r.success) ElMessage.warning(r.reason)
+    if (r.review_required) ElMessage.error(r.reason)
+    else if (r.reason) ElMessage.warning(r.reason)
     else ElMessage.success(`完成：成功 ${r.success}，失败 ${r.fail}，跳过 ${r.skipped}`)
     dmDlg.value = false
     load()

@@ -4,7 +4,7 @@ from pathlib import Path
 
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from sqlmodel import Session, select
 
@@ -12,6 +12,7 @@ from app.config import settings, has_deepseek
 from app.db import init_db, engine
 from app.models import LiveRoom, FgGroup, BroadcastPlan
 from app.schemas import log  # noqa
+from app.services.safety_guard import SafetyStateError
 from app.routers import (auth, collect, videos, monitor, leads,
                           comments, dashboard, dm, settings as sys_settings,
                           cards, sensitive_words, accounts, proxy, messages,
@@ -51,6 +52,12 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(title="抖音AI意向客户截流获客系统", lifespan=lifespan)
+
+
+@app.exception_handler(SafetyStateError)
+async def safety_unavailable(_request, exc: SafetyStateError):
+    return JSONResponse(status_code=503, content={"detail": str(exc)})
+
 
 app.add_middleware(
     CORSMiddleware,

@@ -4,6 +4,7 @@ from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
+from sqlalchemy import update
 from sqlmodel import Session, select
 
 from app.db import get_session
@@ -111,10 +112,10 @@ def delete_plan(plan_id: int, s: Session = Depends(get_session)):
     if not plan:
         raise HTTPException(404, "计划不存在")
     broadcast_engine.pause_plan(plan_id)
-    # 删除关联日志
-    logs = s.exec(select(BroadcastLog).where(BroadcastLog.plan_id == plan_id)).all()
-    for lg in logs:
-        s.delete(lg)
+    if broadcast_engine.is_running(plan_id):
+        raise HTTPException(409, "计划正在停止，任务退出后才能删除")
+    # SQLite 可能复用计划主键。仅解除关联，保留审计、去重和配额依据。
+    s.execute(update(BroadcastLog).where(BroadcastLog.plan_id == plan_id).values(plan_id=None))
     s.delete(plan); s.commit()
     return {"ok": True}
 

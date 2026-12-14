@@ -90,10 +90,11 @@ class DMLog(SQLModel, table=True):
     """私信发送记录。"""
     id: Optional[int] = Field(default=None, primary_key=True)
     lead_id: Optional[int] = Field(default=None, foreign_key="lead.id")
+    target_uid: str = ""
     sec_uid: str = Field(index=True)
     nickname: str = ""
     message: str = ""
-    status: str = "成功"            # 成功/失败/跳过/干跑
+    status: str = "成功"            # 成功/失败/待人工核实/跳过/干跑
     error: str = ""
     dry_run: bool = False
     sent_at: datetime = Field(default_factory=_now)
@@ -255,7 +256,7 @@ class BroadcastLog(SQLModel, table=True):
     target_uid: str = ""
     target_nickname: str = ""
     message: str = ""
-    status: str = "待发送"           # 待发送/成功/失败/跳过
+    status: str = "待发送"           # 待发送/待人工核实/成功/失败/跳过
     error: str = ""
     sent_at: Optional[datetime] = None
     created_at: datetime = Field(default_factory=_now)

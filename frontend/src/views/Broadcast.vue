@@ -194,7 +194,7 @@ async function openLogs(id) {
 }
 async function del(id) {
   try {
-    await ElMessageBox.confirm('确定删除该计划及关联日志？', '删除确认', { type: 'warning' })
+    await ElMessageBox.confirm('确定删除该计划？发送记录将保留用于审计、去重和配额统计。', '删除确认', { type: 'warning' })
   } catch { return }
   await http.delete(`/broadcast/${id}`)
   ElMessage.success('已删除')

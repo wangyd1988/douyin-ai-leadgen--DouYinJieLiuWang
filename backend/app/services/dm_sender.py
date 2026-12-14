@@ -7,8 +7,6 @@
 import asyncio
 import json
 import random
-import time
-from datetime import datetime, timezone
 from typing import Optional
 
 from sqlmodel import Session, select
@@ -75,29 +73,9 @@ def _already_sent(sec_uid: str, uid: str = "") -> bool:
 
 
 async def _send_one(lead: Lead, message: str) -> tuple[bool, str]:
-    """API 直连私信：建会话 → 发送。返回(成功, 原因)。
-    优先用采集时已拿到的数字 lead.uid（跳过风控的 www /profile/other 解析）；
-    若开启 safety_skip_missing_uid（默认开启），缺少数字 uid 时直接跳过高风险解析。"""
-    from app.services import dm_api, safety_guard, sensitive_words as sw
-    clean_msg, blocked = sw.sanitize_message(message)
-    if blocked:
-        return False, f"敏感词拦截: {blocked}"
-
-    uid = None
-    if str(getattr(lead, "uid", "") or "").isdigit():
-        uid = int(lead.uid)
-        log(f"【私信·API】命中已采集 uid={uid} sec_uid={lead.sec_uid[:16]}…（跳过 www 解析）", "info")
-    else:
-        if safety_guard.get_guard_config()["skip_missing_uid"]:
-            return False, "缺少已采集数字 uid，已按护栏跳过高风险 /profile/other 解析（建议人工触达）"
-        log(f"【私信·API】lead 无 uid，回退 www 解析 sec_uid={lead.sec_uid[:16]}…", "info")
-        try:
-            uid, _nick = await asyncio.to_thread(dm_api.resolve_uid, lead.sec_uid)
-        except Exception as e:
-            return False, f"解析uid失败: {e}"
-    log(f"【私信·API】uid={uid} → 发送", "info")
-    ok, reason = await asyncio.to_thread(dm_api.send_message, uid, clean_msg)
-    return ok, reason
+    """仅允许本地已核实并预记的数字 UID，不在线补查目标。"""
+    from app.services import dm_api
+    return await asyncio.to_thread(dm_api.send_message, int(lead.uid), message)
 
 
 async def send_dm(lead_ids: list[int], template: Optional[str] = None,
@@ -113,9 +91,8 @@ async def send_dm(lead_ids: list[int], template: Optional[str] = None,
             return {"skipped": len(leads), "reason": "需二次确认"}
 
     # 护栏 0：全局外发单飞锁（禁止私信与群发/多批次并发发送）
-    owner = "dm_sender"
-    got_lock, lock_msg = safety_guard.try_acquire_outbound(owner)
-    if not got_lock:
+    token, lock_msg = safety_guard.try_acquire_outbound("dm_sender")
+    if token is None:
         log(f"【私信·护栏】{lock_msg}", "warn")
         return {"success": 0, "fail": 0, "skipped": len(leads), "total": len(leads),
                 "busy": True, "reason": lock_msg}
@@ -123,12 +100,12 @@ async def send_dm(lead_ids: list[int], template: Optional[str] = None,
     try:
         return await _send_dm_impl(leads, tmpl, dm_mode, messages)
     finally:
-        safety_guard.release_outbound(owner)
+        safety_guard.release_outbound(token)
 
 
 async def _send_dm_impl(leads: list[Lead], tmpl: str, dm_mode: str,
                         messages: Optional[dict]) -> dict:
-    from app.services import safety_guard
+    from app.services import safety_guard, sensitive_words as sw
 
     # 护栏 1：AI 辅助 + 人工触达模式默认阻止全自动真发
     if safety_guard.is_assist_only():
@@ -186,15 +163,14 @@ async def _send_dm_impl(leads: list[Lead], tmpl: str, dm_mode: str,
                 "total": len(leads), "reason": str(e)}
 
     # 跨渠道去重 + 黑名单 + 缺数字 UID 跳过 + 限频截断
-    skip_no_uid = gcfg["skip_missing_uid"]
     todo, skipped = [], []
     for ld in leads:
         if _already_sent(ld.sec_uid, ld.uid):
             skipped.append((ld, "已在任意渠道发送过，跨渠道去重跳过")); continue
         if ld.status == "黑名单" or safety_guard.is_blacklisted_target(ld.uid, ld.sec_uid):
             skipped.append((ld, "黑名单")); continue
-        if skip_no_uid and not str(getattr(ld, "uid", "") or "").isdigit():
-            skipped.append((ld, "缺少已采集数字 uid，跳过高风险 /profile/other 解析")); continue
+        if not safety_guard.valid_target_uid(ld.uid):
+            skipped.append((ld, "无法确认接收人")); continue
         todo.append(ld)
     remain = min(max(0, d_cap - d_used), max(0, h_cap - h_used))
     todo = todo[: min(settings.dm_max_per_run, remain)]
@@ -204,6 +180,7 @@ async def _send_dm_impl(leads: list[Lead], tmpl: str, dm_mode: str,
     if dm_mode == "AI生成" and not msgs:
         ai_msgs = _generate_dm_messages(todo)
     success, fail, consecutive_fails = 0, 0, 0
+    review_required = False
     circuit_broken = False
     stop_reason = ""
     max_consec = gcfg["max_consecutive_fails"]
@@ -232,6 +209,9 @@ async def _send_dm_impl(leads: list[Lead], tmpl: str, dm_mode: str,
             stop_reason = q_msg
             log(f"【私信·护栏】{stop_reason}", "warn")
             break
+        if safety_guard.is_blacklisted_target(ld.uid, ld.sec_uid):
+            skipped.append((ld, "黑名单"))
+            continue
         if _already_sent(ld.sec_uid, ld.uid):
             skipped.append((ld, "跨渠道去重跳过"))
             continue
@@ -242,39 +222,45 @@ async def _send_dm_impl(leads: list[Lead], tmpl: str, dm_mode: str,
             msg = ai_msgs[ld.id]
         else:
             msg = render_message(tmpl, ld.nickname)
-        try:
-            ok, err = await _send_one(ld, msg)
-            if ok:
-                _record(ld, msg, status="成功")
-                _mark_lead_sent(ld.id)
-                safety_guard.record_dm_sent()
-                success += 1
-                consecutive_fails = 0
-                log(f"【私信】✓ 已发送 → {ld.nickname}", "info")
-            else:
-                _record(ld, msg, status="失败", error=err)
-                fail += 1
-                consecutive_fails += 1
-                log(f"【私信】✗ 失败 → {ld.nickname}：{err}", "warn")
-                if safety_guard.is_circuit_breaker_enabled() and (
-                    safety_guard.detect_risk_signal(err) or consecutive_fails >= max_consec
-                ):
-                    why = err if safety_guard.detect_risk_signal(err) else f"连续失败 {consecutive_fails} 次（{err}）"
-                    stop_reason = safety_guard.trip_circuit_breaker("私信触达", why)
-                    circuit_broken = True
-                    break
-        except Exception as e:
-            err_s = str(e)
-            _record(ld, msg, status="失败", error=err_s)
+        clean_msg, blocked = sw.sanitize_message(msg)
+        row = DMLog(lead_id=ld.id, target_uid=ld.uid, sec_uid=ld.sec_uid,
+                    nickname=ld.nickname, message=clean_msg)
+        if blocked:
+            row.status, row.error = "失败", f"敏感词拦截: {blocked}"
+            with Session(engine) as s:
+                s.add(row)
+                s.commit()
             fail += 1
             consecutive_fails += 1
-            if safety_guard.is_circuit_breaker_enabled() and (
-                safety_guard.detect_risk_signal(err_s) or consecutive_fails >= max_consec
-            ):
-                why = err_s if safety_guard.detect_risk_signal(err_s) else f"连续失败 {consecutive_fails} 次（{err_s}）"
-                stop_reason = safety_guard.trip_circuit_breaker("私信触达", why)
+            if safety_guard.is_circuit_breaker_enabled() and consecutive_fails >= max_consec:
+                stop_reason = safety_guard.trip_circuit_breaker("私信触达", f"连续失败 {consecutive_fails} 次")
                 circuit_broken = True
                 break
+        else:
+            try:
+                safety_guard.reserve_outbound(row, lead_id=ld.id, sec_uid=ld.sec_uid)
+            except safety_guard.OutboundStopped as exc:
+                stop_reason = str(exc)
+                log(f"【私信·护栏】{stop_reason}", "error")
+                break
+            try:
+                ok, err = await _send_one(ld, clean_msg)
+                if ok is not True:
+                    raise safety_guard.ReviewRequired(err)
+                safety_guard.finish_outbound(row, lead_id=ld.id)
+            except (OSError, RuntimeError, ValueError, TypeError) as exc:
+                review_required = True
+                stop_reason = safety_guard.REVIEW_REASON
+                log(f"【私信·护栏】{stop_reason}", "error")
+                if safety_guard.is_circuit_breaker_enabled() and (
+                    safety_guard.detect_risk_signal(str(exc)) or consecutive_fails + 1 >= max_consec
+                ):
+                    safety_guard.trip_circuit_breaker("私信触达", str(exc))
+                    circuit_broken = True
+                break
+            success += 1
+            consecutive_fails = 0
+            log(f"【私信】✓ 已发送 → {ld.nickname}", "info")
         # 限频延迟（受最小发送间隔硬底线约束）
         if i < len(todo) - 1:
             delay = random.randint(delay_min, delay_max)
@@ -282,24 +268,9 @@ async def _send_dm_impl(leads: list[Lead], tmpl: str, dm_mode: str,
                 log(f"【私信】等待 {delay}s 后发送下一条…", "info")
                 await asyncio.sleep(delay)
 
-    log(f"【私信】完成：成功 {success}，失败 {fail}，跳过 {len(skipped)}", "info")
+    log(f"【私信】{'停止' if stop_reason else '完成'}：成功 {success}，失败 {fail}，跳过 {len(skipped)}", "info")
     return {"success": success, "fail": fail, "skipped": len(skipped), "total": len(leads),
-            "circuit_broken": circuit_broken, "reason": stop_reason}
-
-
-def _record(ld: Lead, message: str, status: str, error: str = "") -> None:
-    with Session(engine) as s:
-        s.add(DMLog(lead_id=ld.id, sec_uid=ld.sec_uid, nickname=ld.nickname,
-                    message=message, status=status, error=error, dry_run=False))
-        s.commit()
-
-
-def _mark_lead_sent(lead_id: int) -> None:
-    with Session(engine) as s:
-        ld = s.get(Lead, lead_id)
-        if ld:
-            ld.status = "已私信"; ld.dm_sent_at = datetime.now(timezone.utc)
-            s.add(ld); s.commit()
+            "circuit_broken": circuit_broken, "review_required": review_required, "reason": stop_reason}
 
 
 def _get_setting(s: Session, key: str, default: str) -> str:
@@ -309,6 +280,7 @@ def _get_setting(s: Session, key: str, default: str) -> str:
 
 
 def preview_dm(lead_ids: list[int], template: Optional[str] = None) -> list[dict]:
+    from app.services import safety_guard
     with Session(engine) as s:
         leads = s.exec(select(Lead).where(Lead.id.in_(lead_ids))).all()
         tmpl = template or _get_setting(s, "dm_template", settings.default_dm_template)
@@ -330,7 +302,8 @@ def preview_dm(lead_ids: list[int], template: Optional[str] = None) -> list[dict
         out.append({
             "lead_id": ld.id, "nickname": ld.nickname, "sec_uid": ld.sec_uid,
             "message": msg, "generated": generated,
-            "missing_uid": not str(getattr(ld, "uid", "") or "").isdigit(),
-            "will_skip": _already_sent(ld.sec_uid, ld.uid) or ld.status == "黑名单",
+            "missing_uid": not safety_guard.valid_target_uid(ld.uid),
+            "will_skip": (not safety_guard.valid_target_uid(ld.uid) or _already_sent(ld.sec_uid, ld.uid)
+                          or safety_guard.is_blacklisted_target(ld.uid, ld.sec_uid)),
         })
     return out

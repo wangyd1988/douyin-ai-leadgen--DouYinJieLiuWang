@@ -1,14 +1,12 @@
 """消息管理：拉取会话列表/消息 + 发送（文本/卡片）。"""
 import json
-import time
-import uuid
 from typing import Optional
 
 import requests
 from sqlmodel import Session, select
 
 from app.db import engine
-from app.models import Conversation, Message, Account
+from app.models import Conversation, Message, Account, DMLog
 
 requests.packages.urllib3.disable_warnings()
 _consec_send_fails = 0
@@ -83,7 +81,7 @@ def fetch_conversations() -> list[dict]:
             }
             for c in convs
         ]
-    except safety_guard.RiskControlTripped:
+    except (safety_guard.RiskControlTripped, safety_guard.SafetyStateError):
         raise
     except Exception:
         return []
@@ -125,7 +123,7 @@ def fetch_messages(conversation_id: str, cursor: str = "0", count: int = 50) -> 
             }
             for m in msgs
         ]
-    except safety_guard.RiskControlTripped:
+    except (safety_guard.RiskControlTripped, safety_guard.SafetyStateError):
         raise
     except Exception:
         return []
@@ -205,20 +203,39 @@ def sync_all() -> dict:
     return {"ok": True, "conversations": len(convs), "new": new_convs}
 
 
-def send_message(conversation_id: str, content: str, message_type: str = "text") -> dict:
+def send_message(conversation_id: str, content: str, message_type: str = "text",
+                 *, auto_sender_uid: Optional[str] = None) -> dict:
+    from app.services import safety_guard
+    token, reason = safety_guard.try_acquire_outbound("message")
+    if token is None:
+        return {"ok": False, "busy": True, "error": reason}
+    try:
+        return _send_message(conversation_id, content, message_type, auto_sender_uid)
+    except safety_guard.OutboundStopped as exc:
+        return {"ok": False, "blocked": True, "error": str(exc)}
+    except safety_guard.ReviewRequired as exc:
+        return {"ok": False, "review_required": True, "error": str(exc)}
+    finally:
+        safety_guard.release_outbound(token)
+
+
+def _send_message(conversation_id: str, content: str, message_type: str,
+                  auto_sender_uid: Optional[str]) -> dict:
     """发送消息到指定会话（敏感词/冷却/作息/日时硬配额/最小间隔/连续失败熔断全套保护）。"""
     global _consec_send_fails
     from app.services import sensitive_words as sw, safety_guard
     cd = safety_guard.get_cooldown_status()
     if cd["active"]:
         return {"ok": False, "cooldown_active": True,
-                "error": f"当前处于熔断冷却保护期（剩余约 {cd['remaining_minutes']} 分钟），暂不发送消息"}
+                "error": cd["reason"] if cd.get("manual_stop") else
+                f"当前处于熔断冷却保护期（剩余约 {cd['remaining_minutes']} 分钟），暂不发送消息"}
     in_hours, hours_msg = safety_guard.check_active_hours()
     if not in_hours:
         return {"ok": False, "outside_active_hours": True, "error": hours_msg}
     allowed, quota_msg = safety_guard.check_dm_quotas()
     if not allowed:
-        return {"ok": False, "quota_exceeded": True, "error": quota_msg}
+        return {"ok": False, "quota_exceeded": True,
+                "review_required": quota_msg == safety_guard.REVIEW_REASON, "error": quota_msg}
     iv_ok, wait_sec = safety_guard.check_dm_interval()
     if not iv_ok:
         return {"ok": False, "rate_limited": True,
@@ -243,41 +260,38 @@ def send_message(conversation_id: str, content: str, message_type: str = "text")
         "extend": json.dumps({"sender": acc["uid"]}),
     }
     max_consec = safety_guard.get_guard_config()["max_consecutive_fails"]
+    row = DMLog(sec_uid="", message=clean_content[:200])
+    safety_guard.reserve_outbound(row, conversation_id=conversation_id,
+                                  account_id=acc.get("account_id"), auto_sender_uid=auto_sender_uid)
     try:
         from app.services import proxy_pool
         r = requests.post(url, headers=headers, cookies=acc["cookies"], json=payload,
                           proxies=proxy_pool.get_requests_proxies(), timeout=10, verify=False)
         data = r.json()
-        if data.get("status_code") == 0:
-            _consec_send_fails = 0
-            safety_guard.record_dm_sent()
-            # 记入 DMLog，纳入全局单日/每小时配额统计，防止绕过限额
-            try:
-                from app.models import DMLog
-                with Session(engine) as s:
-                    s.add(DMLog(
-                        sec_uid=conversation_id, nickname=conversation_id[:32],
-                        message=clean_content[:200], status="成功", dry_run=False,
-                    ))
-                    s.commit()
-            except Exception:
-                pass
-            return {"ok": True}
-        err = str(data.get("status_msg") or "发送失败")
+    except (requests.RequestException, OSError, ValueError, RuntimeError) as exc:
         _consec_send_fails += 1
         if safety_guard.is_circuit_breaker_enabled() and (
-            safety_guard.detect_risk_signal(err) or _consec_send_fails >= max_consec
+            safety_guard.detect_risk_signal(str(exc)) or _consec_send_fails >= max_consec
         ):
-            why = err if safety_guard.detect_risk_signal(err) else f"连续失败 {_consec_send_fails} 次（{err}）"
-            safety_guard.trip_circuit_breaker("消息发送", why)
+            safety_guard.trip_circuit_breaker("消息发送", type(exc).__name__)
             _consec_send_fails = 0
-        return {"ok": False, "error": err}
-    except Exception as e:
-        _consec_send_fails += 1
-        err_s = str(e)
-        if safety_guard.is_circuit_breaker_enabled() and (
-            safety_guard.detect_risk_signal(err_s) or _consec_send_fails >= max_consec
-        ):
-            safety_guard.trip_circuit_breaker("消息发送", err_s)
-            _consec_send_fails = 0
-        return {"ok": False, "error": err_s}
+        raise safety_guard.ReviewRequired(safety_guard.REVIEW_REASON) from exc
+    code = data.get("status_code") if isinstance(data, dict) else None
+    confirmed = type(code) is int and getattr(r, "status_code", None) == 200
+    if confirmed and code == 0:
+        safety_guard.finish_outbound(row)
+        _consec_send_fails = 0
+        return {"ok": True}
+    detail = data.get("status_msg") if isinstance(data, dict) else None
+    err = f"{code}: {detail or '发送失败'}"
+    _consec_send_fails += 1
+    if safety_guard.is_circuit_breaker_enabled() and (
+        safety_guard.detect_risk_signal(err) or _consec_send_fails >= max_consec
+    ):
+        why = err if safety_guard.detect_risk_signal(err) else f"连续失败 {_consec_send_fails} 次（{err}）"
+        safety_guard.trip_circuit_breaker("消息发送", why)
+        _consec_send_fails = 0
+    if not confirmed:
+        raise safety_guard.ReviewRequired(safety_guard.REVIEW_REASON)
+    safety_guard.finish_outbound(row, rejection=err)
+    return {"ok": False, "error": err}

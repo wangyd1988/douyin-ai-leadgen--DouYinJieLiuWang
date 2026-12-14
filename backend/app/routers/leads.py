@@ -4,6 +4,7 @@ import json
 from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query
+from sqlalchemy import update
 from sqlmodel import Session, select, func
 
 from app.db import get_session
@@ -83,8 +84,11 @@ def _get_lead_or_404(lid: int, s: Session) -> Lead:
 
 @router.post("/{lid}/ignore")
 def ignore(lid: int, s: Session = Depends(get_session)):
-    ld = _get_lead_or_404(lid, s)
-    ld.status = "已忽略"; s.add(ld); s.commit()
+    result = s.execute(update(Lead).where(Lead.id == lid, Lead.status != "黑名单").values(status="已忽略"))
+    if not result.rowcount:
+        _get_lead_or_404(lid, s)
+        raise HTTPException(409, "不能通过标记已忽略解除黑名单")
+    s.commit()
     return {"ok": True}
 
 

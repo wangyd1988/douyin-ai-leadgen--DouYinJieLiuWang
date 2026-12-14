@@ -1,12 +1,12 @@
 """系统设置 + AI 测试。"""
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, HTTPException
 from sqlmodel import Session, select
 
 from app.db import get_session
 from app.models import SystemSetting
 from app.schemas import SettingsIn, AIModelsIn
 from app.config import settings as cfg, has_deepseek
-from app.services import intent_ai
+from app.services import intent_ai, safety_guard
 
 router = APIRouter(prefix="/api", tags=["system"])
 
@@ -23,7 +23,8 @@ def get_settings(s: Session = Depends(get_session)):
               "safety_skip_missing_uid"):
         if k in data:
             data[k] = str(data[k]).lower() in ("1", "true", "yes")
-    from app.services import safety_guard
+    for k in safety_guard.COOLDOWN_KEYS:
+        data.pop(k, None)
     summary = safety_guard.get_safety_summary()
     # AI 配置（DB 优先，回退 .env）；API Key 仅返回掩码
     from app.services import llm
@@ -55,6 +56,7 @@ def get_settings(s: Session = Depends(get_session)):
             "safety_max_convs_per_poll": summary["max_convs_per_poll"],
             "safety_active_monitors": summary["active_monitors"],
             "safety_outbound_busy": summary["outbound_busy"],
+            "safety_outbound_review_required": summary["outbound_review_required"],
             "safety_cooldown": summary["cooldown"],
             "safety_in_active_hours": summary["in_active_hours"],
             "safety_scrape_delay_min": summary["scrape_delay_min"],
@@ -71,6 +73,8 @@ def get_settings(s: Session = Depends(get_session)):
 
 @router.put("/settings")
 def put_settings(payload: SettingsIn, s: Session = Depends(get_session)):
+    if safety_guard.COOLDOWN_KEYS.intersection(payload.settings):
+        raise HTTPException(400, "熔断状态不能通过通用设置修改")
     for k, v in payload.settings.items():
         # API Key：空值或掩码串保持原值（GET 返回掩码，避免回写覆盖真实 key）
         if k == "ai_api_key" and (not v or "****" in str(v)):
@@ -115,12 +119,10 @@ def prompt_default():
 @router.get("/safety/status")
 def safety_status():
     """查询安全护栏状态（含配额与熔断冷却状态）。"""
-    from app.services import safety_guard
     return safety_guard.get_safety_summary()
 
 
 @router.post("/safety/clear-cooldown")
 def clear_safety_cooldown():
     """手动解除熔断冷却保护期。"""
-    from app.services import safety_guard
     return safety_guard.clear_cooldown()

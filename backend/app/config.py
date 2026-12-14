@@ -4,7 +4,10 @@ from pathlib import Path
 from dotenv import load_dotenv
 
 BASE_DIR = Path(__file__).resolve().parent.parent  # backend/
-DATA_DIR = BASE_DIR / "data"
+# APP_DATA_DIR 可把运行数据（数据库等）指向隔离目录，供测试/冒烟使用，避免触碰真实 data/。
+DATA_DIR = Path(os.getenv("APP_DATA_DIR") or BASE_DIR / "data").expanduser()
+if not DATA_DIR.is_absolute():
+    DATA_DIR = (BASE_DIR / DATA_DIR).resolve()
 DATA_DIR.mkdir(parents=True, exist_ok=True)
 
 load_dotenv(BASE_DIR / ".env")
@@ -49,8 +52,8 @@ class Settings:
     host: str = os.getenv("HOST", "127.0.0.1")
     port: int = _int("PORT", 8000)
 
-    # 数据库
-    db_url: str = f"sqlite:///{DATA_DIR / 'app.db'}"
+    # 数据库（DATABASE_URL 可覆盖，供测试指向临时库）
+    db_url: str = os.getenv("DATABASE_URL") or f"sqlite:///{DATA_DIR / 'app.db'}"
 
     # 通用默认配置（行业无关；关键词/竞品/产品名由使用者在「系统设置」按自身场景填写）
     default_keywords: list = []

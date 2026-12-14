@@ -16,6 +16,7 @@ import time
 from datetime import datetime, timedelta, timezone
 from typing import Optional
 
+from sqlalchemy import case
 from sqlmodel import Session, select, func
 
 from app.db import engine
@@ -49,11 +50,27 @@ class RiskControlTripped(RuntimeError):
 
 
 def _read_settings_map() -> dict[str, str]:
+    """只读取 safety_* 护栏设置，避免每次把 ai_api_key 等无关敏感设置读进内存。"""
     try:
         with Session(engine) as s:
-            return {r.key: r.value for r in s.exec(select(SystemSetting)).all()}
+            rows = s.exec(
+                select(SystemSetting.key, SystemSetting.value)
+                .where(SystemSetting.key.startswith("safety_"))
+            ).all()
+            return {k: v for k, v in rows}
     except Exception:
         return {}
+
+
+def _read_setting(key: str) -> Optional[str]:
+    """单键读取（is_assist_only 等高频判断不必读整张设置表）。"""
+    try:
+        with Session(engine) as s:
+            return s.exec(
+                select(SystemSetting.value).where(SystemSetting.key == key)
+            ).first()
+    except Exception:
+        return None
 
 
 def _write_setting(key: str, value: str) -> None:
@@ -91,9 +108,9 @@ def _as_float(raw: Optional[str], default: float, min_val: float = 0.0) -> float
         return default
 
 
-def get_guard_config() -> dict:
-    """读取当前生效的护栏配置。"""
-    m = _read_settings_map()
+def get_guard_config(settings_map: Optional[dict] = None) -> dict:
+    """读取当前生效的护栏配置。可传入已读好的 safety_* 设置表复用，避免重复查库。"""
+    m = _read_settings_map() if settings_map is None else settings_map
     d_min = _as_float(m.get("safety_scrape_delay_min"), 3.0, 0.0)
     d_max = max(d_min, _as_float(m.get("safety_scrape_delay_max"), 6.0, 0.0))
     daily_dm = _as_int(m.get("safety_daily_dm_cap"), 10, 1, HARD_MAX_DAILY_DM_CAP)
@@ -124,16 +141,16 @@ def get_guard_config() -> dict:
 
 
 def is_assist_only() -> bool:
-    return get_guard_config()["assist_only"]
+    return _as_bool(_read_setting("safety_assist_only"), True)
 
 
 def is_circuit_breaker_enabled() -> bool:
-    return get_guard_config()["circuit_breaker"]
+    return _as_bool(_read_setting("safety_circuit_breaker"), True)
 
 
-def check_active_hours() -> tuple[bool, str]:
+def check_active_hours(cfg: Optional[dict] = None) -> tuple[bool, str]:
     """检查当前是否处于正常作息时段（避免深夜自动化特征，兼容跨日窗口）。"""
-    cfg = get_guard_config()
+    cfg = get_guard_config() if cfg is None else cfg
     if not cfg["active_hours_only"]:
         return True, ""
     now_hour = datetime.now().astimezone().hour
@@ -228,7 +245,7 @@ def record_dm_sent() -> None:
 
 def check_dm_interval() -> tuple[bool, int]:
     """核验距离上次成功发送是否满足最小发送间隔（safety_min_dm_interval_sec）。"""
-    floor = get_guard_config()["min_dm_interval_sec"]
+    floor = _as_int(_read_setting("safety_min_dm_interval_sec"), 60, 0, 600)
     if floor <= 0:
         return True, 0
     with _state_lock:
@@ -321,19 +338,44 @@ def _today_utc() -> datetime:
     return local_midnight.astimezone(timezone.utc)
 
 
-def _count_dm_since(since_utc: datetime) -> int:
-    with Session(engine) as s:
-        dm_cnt = s.exec(
-            select(func.count(DMLog.id)).where(
-                DMLog.status == "成功", DMLog.sent_at >= since_utc
+def _count_dm_since(since_utc: datetime, s: Optional[Session] = None) -> int:
+    if s is not None:
+        return _count_dm_since_in(s, since_utc)
+    with Session(engine) as session:
+        return _count_dm_since_in(session, since_utc)
+
+
+def _count_dm_since_in(s: Session, since_utc: datetime) -> int:
+    dm_cnt = s.exec(
+        select(func.count(DMLog.id)).where(
+            DMLog.status == "成功", DMLog.sent_at >= since_utc
+        )
+    ).first() or 0
+    bc_cnt = s.exec(
+        select(func.count(BroadcastLog.id)).where(
+            BroadcastLog.status == "成功", BroadcastLog.sent_at >= since_utc
             )
-        ).first() or 0
-        bc_cnt = s.exec(
-            select(func.count(BroadcastLog.id)).where(
-                BroadcastLog.status == "成功", BroadcastLog.sent_at >= since_utc
-            )
-        ).first() or 0
+    ).first() or 0
     return int(dm_cnt) + int(bc_cnt)
+
+
+def _dm_used_pair(s: Session, today_utc: datetime, hour_ago_utc: datetime) -> tuple[int, int]:
+    """一次会话内用条件聚合同时算今日/近 1 小时已发数（每张表 1 条查询而非 2 条）。"""
+    # 凌晨时近 1 小时窗口会跨到昨日，取两窗口较早者为下界再条件聚合，避免漏计
+    since = min(today_utc, hour_ago_utc)
+
+    def _pair(model):
+        row = s.exec(
+            select(
+                func.coalesce(func.sum(case((model.sent_at >= today_utc, 1), else_=0)), 0),
+                func.coalesce(func.sum(case((model.sent_at >= hour_ago_utc, 1), else_=0)), 0),
+            ).where(model.status == "成功", model.sent_at >= since)
+        ).first()
+        return (int(row[0] or 0), int(row[1] or 0)) if row else (0, 0)
+
+    dm_day, dm_hour = _pair(DMLog)
+    bc_day, bc_hour = _pair(BroadcastLog)
+    return dm_day + bc_day, dm_hour + bc_hour
 
 
 def daily_dm_used() -> int:
@@ -362,13 +404,16 @@ def check_hourly_dm_quota() -> tuple[bool, int, int]:
 
 
 def check_dm_quotas() -> tuple[bool, str]:
-    """综合核验单日 + 每小时私信硬配额。"""
-    ok_d, d_used, d_cap = check_daily_dm_quota()
-    if not ok_d:
-        return False, f"已达到全局单日私信硬上限（{d_used}/{d_cap}），今日不再发送"
-    ok_h, h_used, h_cap = check_hourly_dm_quota()
-    if not ok_h:
-        return False, f"已达到每小时私信硬上限（{h_used}/{h_cap}），请 1 小时后再发以降低频控风险"
+    """综合核验单日 + 每小时私信硬配额（配置只读一次、计数共用一个会话）。"""
+    cfg = get_guard_config()
+    with Session(engine) as s:
+        d_used, h_used = _dm_used_pair(
+            s, _today_utc(), datetime.now(timezone.utc) - timedelta(hours=1)
+        )
+    if d_used >= cfg["daily_dm_cap"]:
+        return False, f"已达到全局单日私信硬上限（{d_used}/{cfg['daily_dm_cap']}），今日不再发送"
+    if h_used >= cfg["hourly_dm_cap"]:
+        return False, f"已达到每小时私信硬上限（{h_used}/{cfg['hourly_dm_cap']}），请 1 小时后再发以降低频控风险"
     return True, ""
 
 
@@ -389,9 +434,9 @@ def check_daily_scrape_quota() -> tuple[bool, int, int]:
     return used < cap, used, cap
 
 
-def get_cooldown_status() -> dict:
-    """查询当前是否处于熔断冷却期。"""
-    m = _read_settings_map()
+def get_cooldown_status(settings_map: Optional[dict] = None) -> dict:
+    """查询当前是否处于熔断冷却期。可传入已读好的 safety_* 设置表复用。"""
+    m = _read_settings_map() if settings_map is None else settings_map
     until_ts = _as_float(m.get(_COOLDOWN_UNTIL_KEY), 0.0, 0.0)
     now = time.time()
     remain_sec = max(0, int(until_ts - now))
@@ -414,7 +459,7 @@ def clear_cooldown() -> dict:
 
 def trip_circuit_breaker(module: str, reason: str) -> str:
     """触发风控熔断：记录错误日志、锁定冷却期并推送告警通知。"""
-    mins = get_guard_config()["cooldown_minutes"]
+    mins = _as_int(_read_setting("safety_cooldown_minutes"), 30, 1, 1440)
     until_ts = time.time() + mins * 60
     _write_setting(_COOLDOWN_UNTIL_KEY, str(int(until_ts)))
     _write_setting(_COOLDOWN_REASON_KEY, f"{module}: {reason[:120]}")
@@ -432,23 +477,30 @@ def trip_circuit_breaker(module: str, reason: str) -> str:
 
 
 def get_safety_summary() -> dict:
-    """返回完整安全护栏态势（供看板与设置页展示）。"""
-    cfg = get_guard_config()
-    _, dm_used, dm_cap = check_daily_dm_quota()
-    _, h_used, h_cap = check_hourly_dm_quota()
-    _, sc_used, sc_cap = check_daily_scrape_quota()
-    in_hours, hours_msg = check_active_hours()
+    """返回完整安全护栏态势（供看板与设置页展示）。
+
+    设置表只读一次（且只读 safety_*），私信/采集计数共用一个会话，
+    避免此前 summary 内 5 次重复读设置 + 多次开会话查配额。
+    """
+    settings_map = _read_settings_map()
+    cfg = get_guard_config(settings_map)
+    today_utc = _today_utc()
+    with Session(engine) as s:
+        dm_used, h_used = _dm_used_pair(
+            s, today_utc, datetime.now(timezone.utc) - timedelta(hours=1)
+        )
+        sc_used = int(s.exec(
+            select(func.count(Video.id)).where(Video.collected_at >= today_utc)
+        ).first() or 0)
+    in_hours, hours_msg = check_active_hours(cfg)
     return {
         **cfg,
         "daily_dm_used": dm_used,
-        "daily_dm_cap": dm_cap,
         "hourly_dm_used": h_used,
-        "hourly_dm_cap": h_cap,
         "daily_scrape_used": sc_used,
-        "daily_scrape_cap": sc_cap,
         "in_active_hours": in_hours,
         "active_hours_msg": hours_msg,
         "active_monitors": get_active_monitor_count(),
         "outbound_busy": get_outbound_owner() is not None,
-        "cooldown": get_cooldown_status(),
+        "cooldown": get_cooldown_status(settings_map),
     }

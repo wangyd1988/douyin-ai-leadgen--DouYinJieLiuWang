@@ -2,24 +2,26 @@
 import asyncio
 import json
 from typing import Optional
-from datetime import datetime
-from fastapi import APIRouter, Depends, HTTPException
-from fastapi.responses import FileResponse
+
+from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlmodel import Session, select, func
 
-from app.db import get_session, DATA_DIR
+from app.db import get_session
 from app.models import Lead
-from app.schemas import LeadReanalyzeIn, IdsIn
+from app.schemas import LeadNoteIn, LeadReanalyzeIn, log
 from app.services import intent_ai
-from app.schemas import log
 
 router = APIRouter(prefix="/api/leads", tags=["leads"])
 
 
 @router.get("")
-def list_leads(level: Optional[str] = None, group_id: Optional[int] = None,
-               status: Optional[str] = None, q: Optional[str] = None,
-               limit: int = 500, offset: int = 0, paged: bool = False,
+def list_leads(level: Optional[str] = Query(default=None, max_length=20),
+               group_id: Optional[int] = Query(default=None, ge=1),
+               status: Optional[str] = Query(default=None, max_length=20),
+               q: Optional[str] = Query(default=None, max_length=200),
+               limit: int = Query(default=500, ge=1, le=1000),
+               offset: int = Query(default=0, ge=0, le=1_000_000),
+               paged: bool = False,
                s: Session = Depends(get_session)):
     conds = []
     if level and level != "全部":
@@ -72,24 +74,31 @@ async def reanalyze(payload: LeadReanalyzeIn):
     return await asyncio.to_thread(intent_ai.score_pending, None, None)
 
 
+def _get_lead_or_404(lid: int, s: Session) -> Lead:
+    ld = s.get(Lead, lid)
+    if ld is None:
+        raise HTTPException(status_code=404, detail="线索不存在")
+    return ld
+
+
 @router.post("/{lid}/ignore")
 def ignore(lid: int, s: Session = Depends(get_session)):
-    ld = s.get(Lead, lid)
-    if ld: ld.status = "已忽略"; s.add(ld); s.commit()
+    ld = _get_lead_or_404(lid, s)
+    ld.status = "已忽略"; s.add(ld); s.commit()
     return {"ok": True}
 
 
 @router.post("/{lid}/block")
 def block(lid: int, s: Session = Depends(get_session)):
-    ld = s.get(Lead, lid)
-    if ld: ld.status = "黑名单"; s.add(ld); s.commit()
+    ld = _get_lead_or_404(lid, s)
+    ld.status = "黑名单"; s.add(ld); s.commit()
     return {"ok": True}
 
 
 @router.post("/{lid}/note")
-def note(lid: int, body: dict, s: Session = Depends(get_session)):
-    ld = s.get(Lead, lid)
-    if ld: ld.note = body.get("note", ""); s.add(ld); s.commit()
+def note(lid: int, body: LeadNoteIn, s: Session = Depends(get_session)):
+    ld = _get_lead_or_404(lid, s)
+    ld.note = body.note; s.add(ld); s.commit()
     return {"ok": True}
 
 

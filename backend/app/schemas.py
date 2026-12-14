@@ -1,9 +1,10 @@
 """Pydantic IO 模型 + 运行日志/事件总线。"""
 import asyncio
 import json
+import threading
 from datetime import datetime
 from typing import Optional, Any
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from sqlmodel import Session
 
 from app.db import engine
@@ -14,6 +15,7 @@ class EventBus:
     """简单的线程安全内存事件总线，用于 SSE 推送运行日志。"""
     def __init__(self) -> None:
         self._subscribers: list[tuple[Optional[asyncio.AbstractEventLoop], asyncio.Queue]] = []
+        self._lock = threading.Lock()
 
     def subscribe(self) -> asyncio.Queue:
         q: asyncio.Queue = asyncio.Queue(maxsize=200)
@@ -21,18 +23,28 @@ class EventBus:
             loop = asyncio.get_running_loop()
         except RuntimeError:
             loop = None
-        self._subscribers.append((loop, q))
+        with self._lock:
+            self._subscribers.append((loop, q))
         return q
 
     def unsubscribe(self, q: asyncio.Queue) -> None:
-        self._subscribers = [(lp, item) for lp, item in self._subscribers if item is not q]
+        with self._lock:
+            self._subscribers = [(lp, item) for lp, item in self._subscribers if item is not q]
 
     @staticmethod
     def _safe_put(q: asyncio.Queue, payload: str) -> None:
         try:
             q.put_nowait(payload)
         except asyncio.QueueFull:
-            pass
+            # 队列满时丢最旧一条保最新日志（此前直接丢新日志，看板会停在旧消息上）
+            try:
+                q.get_nowait()
+            except asyncio.QueueEmpty:
+                pass
+            try:
+                q.put_nowait(payload)
+            except asyncio.QueueFull:
+                pass
 
     def publish(self, message: str, level: str = "info") -> None:
         # 写数据库（同步）
@@ -48,7 +60,9 @@ class EventBus:
             "level": level, "message": message,
             "time": datetime.now().strftime("%H:%M:%S"),
         }, ensure_ascii=False)
-        for loop, q in list(self._subscribers):
+        with self._lock:
+            subscribers = list(self._subscribers)
+        for loop, q in subscribers:
             try:
                 if loop and not loop.is_closed():
                     loop.call_soon_threadsafe(self._safe_put, q, payload)
@@ -95,11 +109,15 @@ class VideoFilterIn(BaseModel):
 
 
 class IdsIn(BaseModel):
-    ids: list[int]
+    ids: list[int] = Field(max_length=1000)
+
+
+class LeadNoteIn(BaseModel):
+    note: str = Field(default="", max_length=2000)
 
 
 class LeadReanalyzeIn(BaseModel):
-    ids: Optional[list[int]] = None   # None=全部待处理
+    ids: Optional[list[int]] = Field(default=None, max_length=1000)  # None=全部待处理
     only_unscored: bool = False
 
 

@@ -90,6 +90,14 @@ def _migrate() -> None:
             "CREATE INDEX IF NOT EXISTS idx_lead_collected ON lead(collected_at)",
             "CREATE INDEX IF NOT EXISTS idx_dmlog_status_sent ON dmlog(status, sent_at)",
             "CREATE INDEX IF NOT EXISTS idx_bclog_plan_status_sent ON broadcastlog(plan_id, status, sent_at)",
+            # 线索列表按状态/分组筛选后按分数排序；uid 去重/黑名单查询；护栏计数按状态+时间
+            "CREATE INDEX IF NOT EXISTS idx_lead_status_score_collected ON lead(status, intent_score, collected_at)",
+            "CREATE INDEX IF NOT EXISTS idx_lead_group_score ON lead(group_id, intent_score)",
+            "CREATE INDEX IF NOT EXISTS idx_lead_uid ON lead(uid)",
+            "CREATE INDEX IF NOT EXISTS idx_dmlog_lead_status ON dmlog(lead_id, status)",
+            "CREATE INDEX IF NOT EXISTS idx_bclog_status_sent ON broadcastlog(status, sent_at)",
+            "CREATE INDEX IF NOT EXISTS idx_bclog_target_status ON broadcastlog(target_uid, status)",
+            "CREATE INDEX IF NOT EXISTS idx_video_collected ON video(collected_at)",
         ):
             conn.execute(text(ddl))
 

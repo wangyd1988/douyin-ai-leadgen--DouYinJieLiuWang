@@ -1,20 +1,27 @@
 """评论管理：全部评论留存/筛选/导出。"""
-from datetime import datetime
 from typing import Optional
-from fastapi import APIRouter, Depends
-from fastapi.responses import FileResponse
+
+from fastapi import APIRouter, Depends, HTTPException, Query
+from pydantic import BaseModel
 from sqlmodel import Session, select, func
 
-from app.db import get_session, DATA_DIR
+from app.db import get_session
 from app.models import Comment, Video
 from app.schemas import log
+
+
+class CompetitorIn(BaseModel):
+    is_competitor: bool = True
 
 router = APIRouter(prefix="/api/comments", tags=["comments"])
 
 
 @router.get("")
-def list_comments(video_id: Optional[int] = None, q: Optional[str] = None,
-                  limit: int = 500, offset: int = 0, paged: bool = False,
+def list_comments(video_id: Optional[int] = Query(default=None, ge=1),
+                  q: Optional[str] = Query(default=None, max_length=200),
+                  limit: int = Query(default=500, ge=1, le=1000),
+                  offset: int = Query(default=0, ge=0, le=1_000_000),
+                  paged: bool = False,
                   s: Session = Depends(get_session)):
     conds = []
     if video_id:
@@ -39,11 +46,12 @@ def list_comments(video_id: Optional[int] = None, q: Optional[str] = None,
 
 
 @router.post("/{cid}/competitor")
-def mark_competitor(cid: int, body: dict, s: Session = Depends(get_session)):
+def mark_competitor(cid: int, body: CompetitorIn, s: Session = Depends(get_session)):
     c = s.get(Comment, cid)
-    if c:
-        c.is_competitor = body.get("is_competitor", True)
-        s.add(c); s.commit()
+    if c is None:
+        raise HTTPException(status_code=404, detail="评论不存在")
+    c.is_competitor = body.is_competitor
+    s.add(c); s.commit()
     return {"ok": True}
 
 

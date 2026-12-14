@@ -80,6 +80,21 @@ npm run dev                                    # http://127.0.0.1:5173
 | `DM_DELAY_MIN` / `DM_DELAY_MAX` | 两条私信随机间隔（秒） | 30 / 90 |
 | `MAX_COMMENTS_PER_VIDEO` | 单视频最大抓取评论数 | 50 |
 | `ENABLE_SCHEDULER` | 是否启用每日定时采集 | false |
+| `APP_DATA_DIR` | 运行数据目录（数据库等），测试/冒烟时指向临时目录避免触碰真实数据 | `backend/data` |
+| `DATABASE_URL` | 数据库连接串覆盖（优先于 `APP_DATA_DIR` 推导的 sqlite 路径） | `sqlite:///backend/data/app.db` |
+
+---
+
+## 🧪 测试
+
+后端正式测试位于 `backend/tests/`（标准库 `unittest`，无额外测试依赖），使用隔离的临时数据库，不触碰 `backend/data/app.db`：
+
+```bash
+cd backend
+.venv/bin/python -m unittest discover -s tests -v
+```
+
+前端构建：`cd frontend && npm install && npm run build`。
 
 ---
 

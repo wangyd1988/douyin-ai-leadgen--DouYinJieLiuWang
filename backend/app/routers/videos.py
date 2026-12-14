@@ -1,7 +1,7 @@
 """筛选作品。"""
 from typing import Optional
 from datetime import datetime, timedelta
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Query
 from sqlmodel import Session, select, func
 
 from app.db import get_session
@@ -12,8 +12,11 @@ router = APIRouter(prefix="/api/videos", tags=["videos"])
 
 
 @router.get("")
-def list_videos(status: Optional[str] = None, group_id: Optional[int] = None,
-                limit: int = 500, offset: int = 0, paged: bool = False,
+def list_videos(status: Optional[str] = Query(default=None, max_length=20),
+                group_id: Optional[int] = Query(default=None, ge=1),
+                limit: int = Query(default=500, ge=1, le=1000),
+                offset: int = Query(default=0, ge=0, le=1_000_000),
+                paged: bool = False,
                 s: Session = Depends(get_session)):
     conds = []
     if status:
